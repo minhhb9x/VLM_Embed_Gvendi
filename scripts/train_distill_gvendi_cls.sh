@@ -6,10 +6,10 @@ set -e
 
 
 
-USE_DISTILL_CSE_LOSS=${1:-False}
+USE_DISTILL_CSE_LOSS=${1:-True}
 USE_DISTILL_GRAD_LOSS=${2:-True}
 KD_WEIGHT=${3:-1.0}
-GRAD_WEIGHT=${4:-0.1}
+GRAD_WEIGHT=${4:-0.5}
 NUM_LAYER=${5:-1}
 PORT=${6:-12347}
 
@@ -57,7 +57,7 @@ D_GRAD=$(bool_to_int "$USE_DISTILL_GRAD_LOSS")
 # Tên experiment
 # ============================================================
 
-EXP_NAME="gvendi_rkda${D_CSE}_grad${D_GRAD}_kd-w${KD_WEIGHT}_grad-w${GRAD_WEIGHT}_l${NUM_LAYER}"
+EXP_NAME="gvendi_simcse${D_CSE}_grad${D_GRAD}_kd-w${KD_WEIGHT}_grad-w${GRAD_WEIGHT}_l${NUM_LAYER}"
 
 OUTPUT_DIR="training/FastVLM-0.5B_cls_${EXP_NAME}"
 CACHE_DIR="caching/B3_Qwen2_2B_cls"

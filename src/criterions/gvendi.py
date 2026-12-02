@@ -152,10 +152,28 @@ class GVENDILoss(nn.Module):
             self.extracted_layer_ids = [f"layers.{num_teacher_layers - 1 - i}."
                 for i in range(self.args.num_layers)]
 
-            for name, param in teacher_model.named_parameters():
-                if ("lora" in name.lower() and any(k in name for k in self.extracted_layer_ids)):
-                    param.requires_grad_(True)
-                    self.teacher_grad_params.append(param)
+            teacher_named_params = list(teacher_model.named_parameters())
+            teacher_has_lora = any(
+                "lora" in name.lower()
+                for name, _ in teacher_named_params
+            )
+
+            self.teacher_grad_params = []
+
+            for name, param in teacher_named_params:
+                if not any(k in name for k in self.extracted_layer_ids):
+                    continue
+
+                if teacher_has_lora and "lora" not in name.lower():
+                    continue
+
+                param.requires_grad_(True)
+                self.teacher_grad_params.append(param)
+
+            if not self.teacher_grad_params:
+                raise ValueError(
+                    f"No teacher parameters selected for {self.extracted_layer_ids}"
+                )
 
             tea_grad_dim = sum(p.numel() for p in self.teacher_grad_params)
             self._tea_rademacher_proj = RademacherProjection(param_dim=tea_grad_dim, proj_dim=self.grad_dim)
@@ -201,6 +219,39 @@ class GVENDILoss(nn.Module):
         student_angle = torch.bmm(student_diff, student_diff.transpose(1, 2)).reshape(-1)
 
         return F.smooth_l1_loss(student_angle, teacher_angle)
+
+    def distillcse_kd_loss(self, S1, S2, T1, T2, tau=0.02):
+        """
+        Distill teacher similarity distribution over in-batch negatives.
+
+        Student and teacher dimensions do not need to match because
+        distillation is applied to pairwise similarity matrices.
+        """
+        S1 = F.normalize(S1.float(), p=2, dim=-1)
+
+        S2 = F.normalize(S2.float(), p=2, dim=-1)
+
+        T1 = F.normalize(T1.float(), p=2, dim=-1)
+
+        T2 = F.normalize(T2.float(), p=2, dim=-1,)
+
+        s_logits = (S1 @ S2.transpose(0, 1)) / tau
+
+        t_logits = (T1 @ T2.transpose(0, 1)) / tau
+
+        # Positive query-passage pairs are on the diagonal.
+        # DistillCSE KD here focuses on the negative distribution.
+        mask = torch.eye(s_logits.size(0), device=s_logits.device, dtype=torch.bool,)
+
+        s_logits = s_logits.masked_fill(mask, torch.finfo(s_logits.dtype).min,)
+
+        t_logits = t_logits.masked_fill( mask,torch.finfo(t_logits.dtype).min,)
+
+        teacher_probs = F.softmax(t_logits,dim=1,).detach()
+
+        student_log_probs = F.log_softmax(s_logits,dim=1,)
+
+        return F.kl_div(student_log_probs, teacher_probs, reduction="batchmean",)
 
     def forward(self, distiller, input_data):
         self.distiller = distiller
@@ -307,9 +358,9 @@ class GVENDILoss(nn.Module):
             # proj_student_qry_reps = projectors['s2t'](all_student_qry_reps)
             # proj_student_pos_reps = projectors['s2t'](all_student_pos_reps)
 
-            kd_loss = self.rkd_angle(
-                torch.cat([all_student_qry_reps, all_student_pos_reps], dim=0),
-                torch.cat([all_teacher_qry_reps, all_teacher_pos_reps], dim=0)
+            kd_loss = self.distillcse_kd_loss(
+                all_student_qry_reps, all_student_pos_reps,
+                all_teacher_qry_reps, all_teacher_pos_reps,
             )
         
         loss = contrastive_loss + self.args.grad_weight * grad_loss + self.args.kd_weight * kd_loss
