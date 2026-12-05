@@ -1,5 +1,5 @@
 [project]
-name = "talas-vlm-embed"
+name = "VLM_Embed_Gvendi"
 version = "0.1.0"
 description = "VLM embedding training and evaluation scripts."
 readme = "README.md"
@@ -7,13 +7,13 @@ requires-python = ">=3.11,<3.13"
 license = "Apache-2.0"
 dependencies = [
     "torch==2.7.1",
-    "numpy==1.26.4",
     "torchvision==0.22.1",
     "transformers==4.57.6",
     "huggingface-hub",
     "peft==0.17.1",
     "accelerate==1.10.1",
     "datasets==4.1.1",
+    "numpy",
     "scipy",
     "tqdm",
     "wandb",

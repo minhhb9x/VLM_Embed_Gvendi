@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 2
 requires-python = ">=3.11, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'darwin'",
@@ -2191,83 +2191,6 @@ wheels = [
 ]
 
 [[package]]
-name = "talas-vlm-embed"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "accelerate" },
-    { name = "datasets" },
-    { name = "decord" },
-    { name = "deepspeed" },
-    { name = "einops" },
-    { name = "gpustat" },
-    { name = "hdbscan" },
-    { name = "hjson" },
-    { name = "hnswlib" },
-    { name = "huggingface-hub" },
-    { name = "matplotlib" },
-    { name = "num2words" },
-    { name = "numba" },
-    { name = "numpy" },
-    { name = "opencv-python" },
-    { name = "peft" },
-    { name = "pillow" },
-    { name = "py-cpuinfo" },
-    { name = "qwen-vl-utils" },
-    { name = "ray" },
-    { name = "scikit-image" },
-    { name = "scikit-learn" },
-    { name = "scipy" },
-    { name = "sentencepiece" },
-    { name = "spacy" },
-    { name = "timm" },
-    { name = "torch" },
-    { name = "torchvision" },
-    { name = "tqdm" },
-    { name = "transformers" },
-    { name = "tslearn" },
-    { name = "wandb" },
-    { name = "wrapt" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "accelerate", specifier = "==1.10.1" },
-    { name = "datasets", specifier = "==4.1.1" },
-    { name = "decord" },
-    { name = "deepspeed", specifier = "==0.17.6" },
-    { name = "einops" },
-    { name = "gpustat" },
-    { name = "hdbscan" },
-    { name = "hjson" },
-    { name = "hnswlib" },
-    { name = "huggingface-hub" },
-    { name = "matplotlib" },
-    { name = "num2words", specifier = "==0.5.14" },
-    { name = "numba" },
-    { name = "numpy", specifier = "==1.26.4" },
-    { name = "opencv-python" },
-    { name = "peft", specifier = "==0.17.1" },
-    { name = "pillow" },
-    { name = "py-cpuinfo" },
-    { name = "qwen-vl-utils" },
-    { name = "ray" },
-    { name = "scikit-image" },
-    { name = "scikit-learn" },
-    { name = "scipy" },
-    { name = "sentencepiece" },
-    { name = "spacy" },
-    { name = "timm" },
-    { name = "torch", specifier = "==2.7.1" },
-    { name = "torchvision", specifier = "==0.22.1" },
-    { name = "tqdm" },
-    { name = "transformers", specifier = "==4.57.6" },
-    { name = "tslearn" },
-    { name = "wandb" },
-    { name = "wrapt" },
-]
-
-[[package]]
 name = "thinc"
 version = "8.3.13"
 source = { registry = "https://pypi.org/simple" }
@@ -2541,6 +2464,83 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/53/0c/06f8b233b8fd13b9e5ee11424ef85419ba0d8ba0b3138bf360be2ff56953/urllib3-2.7.0.tar.gz", hash = "sha256:231e0ec3b63ceb14667c67be60f2f2c40a518cb38b03af60abc813da26505f4c", size = 433602, upload-time = "2026-05-07T16:13:18.596Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/3e/5db95bcf282c52709639744ca2a8b149baccf648e39c8cc87553df9eae0c/urllib3-2.7.0-py3-none-any.whl", hash = "sha256:9fb4c81ebbb1ce9531cce37674bbc6f1360472bc18ca9a553ede278ef7276897", size = 131087, upload-time = "2026-05-07T16:13:17.151Z" },
+]
+
+[[package]]
+name = "vlm-embed-gvendi"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "accelerate" },
+    { name = "datasets" },
+    { name = "decord" },
+    { name = "deepspeed" },
+    { name = "einops" },
+    { name = "gpustat" },
+    { name = "hdbscan" },
+    { name = "hjson" },
+    { name = "hnswlib" },
+    { name = "huggingface-hub" },
+    { name = "matplotlib" },
+    { name = "num2words" },
+    { name = "numba" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "peft" },
+    { name = "pillow" },
+    { name = "py-cpuinfo" },
+    { name = "qwen-vl-utils" },
+    { name = "ray" },
+    { name = "scikit-image" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "sentencepiece" },
+    { name = "spacy" },
+    { name = "timm" },
+    { name = "torch" },
+    { name = "torchvision" },
+    { name = "tqdm" },
+    { name = "transformers" },
+    { name = "tslearn" },
+    { name = "wandb" },
+    { name = "wrapt" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "accelerate", specifier = "==1.10.1" },
+    { name = "datasets", specifier = "==4.1.1" },
+    { name = "decord" },
+    { name = "deepspeed", specifier = "==0.17.6" },
+    { name = "einops" },
+    { name = "gpustat" },
+    { name = "hdbscan" },
+    { name = "hjson" },
+    { name = "hnswlib" },
+    { name = "huggingface-hub" },
+    { name = "matplotlib" },
+    { name = "num2words", specifier = "==0.5.14" },
+    { name = "numba" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "peft", specifier = "==0.17.1" },
+    { name = "pillow" },
+    { name = "py-cpuinfo" },
+    { name = "qwen-vl-utils" },
+    { name = "ray" },
+    { name = "scikit-image" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "sentencepiece" },
+    { name = "spacy" },
+    { name = "timm" },
+    { name = "torch", specifier = "==2.7.1" },
+    { name = "torchvision", specifier = "==0.22.1" },
+    { name = "tqdm" },
+    { name = "transformers", specifier = "==4.57.6" },
+    { name = "tslearn" },
+    { name = "wandb" },
+    { name = "wrapt" },
 ]
 
 [[package]]
