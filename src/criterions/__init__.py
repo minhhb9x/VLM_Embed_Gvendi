@@ -37,6 +37,7 @@ from .gvendi import GVENDILoss
 
 from .pga import PGA
 from .pga2 import PGA2
+from .pld import PLDLoss
 from .eos_er_combined_loss import EOSERCombinedLoss
 
 criterion_list = {
@@ -81,6 +82,7 @@ criterion_list = {
 
     "pga": PGA,  # PGA is a special case, it is not a criterion but a framework that can use multiple criteria
     "pga2": PGA2,
+    "pld": PLDLoss,
     "eos_er_combined_loss": EOSERCombinedLoss,
 }
 
