@@ -165,11 +165,12 @@ class PLDLoss(nn.Module):
         )
 
         # Log plain InfoNCE contrastive loss for monitoring (no extra backward pass).
-        with torch.no_grad():
-            contrastive_loss = F.cross_entropy(student_logits, labels)
+        contrastive_loss = F.cross_entropy(student_logits, labels)
+
+        loss = contrastive_loss + pld_loss
 
         return {
-            "loss": pld_loss,
-            "contrastive_loss": contrastive_loss,
+            "loss": loss,
+            "contrastive_loss": contrastive_loss.detach(),
             "kd_loss": pld_loss.detach(),
         }
