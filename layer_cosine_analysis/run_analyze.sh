@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ====== Model config (chọn / sửa model cần chạy) ======
+# ====== Model config ======
 MODEL_NAME="raghavlite/B3_Qwen2_2B"
 CHECKPOINT_PATH=""          # Để trống nếu là base/HF model; điền path nếu là LoRA checkpoint
 MODEL_BACKBONE="qwen2_vl"   # llava_qwen2 | llava_onevision | qwen2_vl | qwen2_5_vl | qwen3_vl | internvl_chat
@@ -16,18 +16,27 @@ LORA_ALPHA=64
 # LORA="True"
 # LORA_R=64
 
-# ====== Data & infer config ======
-DATASET_MODE="train"        # train (MMEB-train / Flickr30k) | eval (MMEB-eval)
-DATASET_NAME="TIGER-Lab/MMEB-train"
-DATASET_SPLIT="original"    # original (train) | test (eval)
-IMAGE_DIR="vlm2vec_train/MMEB-train"
-SUBSETS=("ImageNet_1K" "N24News" "HatefulMemes" "VOC2007" "SUN397")
-SIDE="qry"                  # qry | pos | both (train); qry | tgt (eval)
-
-BATCH_SIZE=4
-MAX_BATCHES=10              # 0 = chạy toàn bộ dataset
+# ====== Eval subsets config ======
+DATASET_NAME="TIGER-Lab/MMEB-eval"
+DATASET_SPLIT="test"
+IMAGE_DIR="eval_images/"
+SUBSETS=(
+  "ImageNet-1K"
+  "N24News"
+  "HatefulMemes"
+  "VOC2007"
+  "SUN397"
+  "Place365"
+  "ImageNet-A"
+  "ImageNet-R"
+  "ObjectNet"
+  "Country211"
+)
+SIDE="qry"                  # qry (image+text) | tgt
+BATCH_SIZE=8
+MAX_BATCHES=0               # 0 = chạy hết từng subset; >0 = giới hạn số batch mỗi subset
 IMAGE_RESOLUTION="low"
-OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_cls"
+OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_eval_cls"
 
 # ====== Run ======
 EXTRA_ARGS=()
@@ -43,7 +52,6 @@ python layer_cosine_analysis/analyze_layer_cosine.py \
   --lora_alpha "${LORA_ALPHA}" \
   --pooling "eos" \
   --normalize "True" \
-  --dataset_mode "${DATASET_MODE}" \
   --dataset_name "${DATASET_NAME}" \
   --subsets "${SUBSETS[@]}" \
   --dataset_split "${DATASET_SPLIT}" \

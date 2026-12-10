@@ -1,8 +1,9 @@
-"""Analyze layer-wise cosine similarities between mean image/text tokens and EOS.
+"""Analyze layer-wise cosine similarities between mean image/text tokens and EOS
+on MMEB-eval subsets.
 
-Uses ``src.criterions.utils.extract_modality_tokens`` to split hidden states
-per layer into image tokens, text tokens, and the final valid (EOS) token, then
-computes:
+Uses ``src.criterions.utils.extract_modality_tokens`` to split hidden states per
+layer into image tokens, text tokens, and the final valid (EOS) token, then
+computes for each eval subset and overall (ALL):
   1. Same-layer cosine:
        cos(mean(image_tokens[l]), eos[l])        for l = 0 .. L-1
        cos(mean(text_tokens[l]),  eos[l])        for l = 0 .. L-1
@@ -15,8 +16,8 @@ computes:
        cos(mean(image_tokens[l]), eos[k])        for all (l, k)
        cos(mean(text_tokens[l]),  eos[k])        for all (l, k)
 
-Layer index ``l = 0 .. L-1`` matches ``extract_modality_tokens``, which excludes
-the initial token embedding layer (so ``l = 0`` is transformer block 1).
+Layer index ``l = 0 .. L-1`` follows ``extract_modality_tokens`` (excludes the
+initial token embedding layer, so ``l = 0`` is transformer block 1).
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import ConcatDataset, DataLoader, Subset
+from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 from transformers import AutoConfig
 
@@ -54,7 +55,44 @@ from src.model.processor import (
     load_processor,
     process_vlm_inputs_fns,
 )
-from src.single_wrapper import SingleCollator, SingleDataset
+
+POS_MOD_CLASS_LABEL = "Represent the class label: "
+POS_MOD_IMAGE_CAPTION = "Represent the image caption: "
+POS_MOD_ANSWER = "Represent the answer: "
+
+POS_MOD_DICT = {
+    "ImageNet-1K": POS_MOD_CLASS_LABEL,
+    "HatefulMemes": POS_MOD_CLASS_LABEL,
+    "SUN397": POS_MOD_CLASS_LABEL,
+    "N24News": POS_MOD_CLASS_LABEL,
+    "VOC2007": POS_MOD_CLASS_LABEL,
+    "Place365": POS_MOD_CLASS_LABEL,
+    "ImageNet-A": POS_MOD_CLASS_LABEL,
+    "ImageNet-R": POS_MOD_CLASS_LABEL,
+    "ObjectNet": POS_MOD_CLASS_LABEL,
+    "Country211": POS_MOD_CLASS_LABEL,
+    "OK-VQA": POS_MOD_ANSWER,
+    "A-OKVQA": POS_MOD_ANSWER,
+    "DocVQA": POS_MOD_ANSWER,
+    "InfographicsVQA": POS_MOD_ANSWER,
+    "ChartQA": POS_MOD_ANSWER,
+    "Visual7W": POS_MOD_ANSWER,
+    "ScienceQA": POS_MOD_ANSWER,
+    "GQA": POS_MOD_ANSWER,
+    "TextVQA": POS_MOD_ANSWER,
+    "VizWiz": POS_MOD_ANSWER,
+    "MSCOCO_i2t": POS_MOD_IMAGE_CAPTION,
+    "VisualNews_i2t": POS_MOD_IMAGE_CAPTION,
+}
+
+METRIC_KEYS = (
+    "img_to_eos_same",
+    "txt_to_eos_same",
+    "img_to_eos_next",
+    "txt_to_eos_next",
+    "img_to_txt_same",
+    "eos_to_eos_next",
+)
 
 
 def str2bool(value: str | bool) -> bool:
@@ -112,6 +150,64 @@ class RunningTensorStats:
         return var.sqrt().tolist()
 
 
+class GroupAccumulator:
+    """Tracks counts and RunningTensorStats for one subset or overall."""
+
+    def __init__(self, save_cross_layer_matrix: bool = True) -> None:
+        self.save_cross_layer_matrix = save_cross_layer_matrix
+        self.total_seen = 0
+        self.skipped_missing_modality = 0
+        self.stats: Dict[str, RunningTensorStats] = {k: RunningTensorStats() for k in METRIC_KEYS}
+        if save_cross_layer_matrix:
+            self.stats["img_to_eos_matrix"] = RunningTensorStats()
+            self.stats["txt_to_eos_matrix"] = RunningTensorStats()
+
+    def add_sample(self, sample_cos: Dict[str, Optional[torch.Tensor]], require_both: bool) -> bool:
+        self.total_seen += 1
+        has_img = sample_cos["num_image_tokens"] > 0
+        has_txt = sample_cos["num_text_tokens"] > 0
+        if require_both and not (has_img and has_txt):
+            self.skipped_missing_modality += 1
+            return False
+
+        for key in METRIC_KEYS:
+            if sample_cos[key] is not None:
+                self.stats[key].update(sample_cos[key])
+
+        if self.save_cross_layer_matrix:
+            if sample_cos["img_to_eos_matrix"] is not None:
+                self.stats["img_to_eos_matrix"].update(sample_cos["img_to_eos_matrix"])
+            if sample_cos["txt_to_eos_matrix"] is not None:
+                self.stats["txt_to_eos_matrix"].update(sample_cos["txt_to_eos_matrix"])
+        return True
+
+    def to_dict(self) -> Dict:
+        result = {
+            "counts": {
+                "total_seen": self.total_seen,
+                "skipped_missing_modality": self.skipped_missing_modality,
+                "img_samples": self.stats["img_to_eos_same"].count,
+                "txt_samples": self.stats["txt_to_eos_same"].count,
+                "both_modalities_samples": self.stats["img_to_txt_same"].count,
+            },
+            "metrics": {
+                key: {
+                    "count": self.stats[key].count,
+                    "mean": self.stats[key].mean_list(),
+                    "std": self.stats[key].std_list(),
+                }
+                for key in METRIC_KEYS
+            },
+        }
+        if self.save_cross_layer_matrix:
+            result["cross_layer_matrices"] = {
+                "description": "Entry [l][k] = mean over samples of cos(mean_modality_tokens[l], eos[k]).",
+                "img_to_eos_mean": self.stats["img_to_eos_matrix"].mean_list(),
+                "txt_to_eos_mean": self.stats["txt_to_eos_matrix"].mean_list(),
+            }
+        return result
+
+
 class CleanEvalCollator:
     """Collator for EvalDataset that outputs clean model inputs for all backbones."""
 
@@ -120,6 +216,24 @@ class CleanEvalCollator:
         self.model_args = model_args
         self.data_args = data_args
         self.process_fn = process_vlm_inputs_fns[model_args.model_backbone]
+
+    @staticmethod
+    def _sanitize_image(img):
+        if not isinstance(img, Image.Image):
+            return img
+        filename = getattr(img, "filename", None)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        width, height = img.size
+        min_size = 16
+        if width < min_size or height < min_size:
+            new_w, new_h = max(width, min_size), max(height, min_size)
+            canvas = Image.new("RGB", (new_w, new_h), (0, 0, 0))
+            canvas.paste(img, ((new_w - width) // 2, (new_h - height) // 2))
+            img = canvas
+        if filename is not None:
+            img.filename = filename
+        return img
 
     def __call__(self, examples):
         texts = [e[0] for e in examples]
@@ -134,15 +248,7 @@ class CleanEvalCollator:
                 max_length=self.data_args.max_len,
             )
 
-        images = []
-        for img in raw_images:
-            if isinstance(img, Image.Image) and img.mode != "RGB":
-                filename = getattr(img, "filename", None)
-                img = img.convert("RGB")
-                if filename is not None:
-                    img.filename = filename
-            images.append(img)
-
+        images = [self._sanitize_image(img) for img in raw_images]
         if backbone in (LLAVA_QWEN2, LLAVA_QWEN2_OLD):
             return self.process_fn({"text": texts, "images": images}, processor=self.processor)
 
@@ -203,42 +309,31 @@ def safe_load_processor(model_args: ModelArguments, data_args: DataArguments):
         raise
 
 
-def build_dataloader(args, model_args: ModelArguments, data_args: DataArguments, processor):
-    if args.dataset_mode == "train":
-        if args.side not in {"qry", "pos", "both"}:
-            raise ValueError("In --dataset_mode train, --side must be 'qry', 'pos', or 'both'")
-        dataset = SingleDataset(data_args, model_args)
-        collator = SingleCollator(
-            processor=processor,
-            model_args=model_args,
-            data_args=data_args,
-            training_args=None,
-        )
-    elif args.dataset_mode == "eval":
-        if args.side == "qry":
-            text_field, img_field = "qry_text", "qry_img_path"
-        elif args.side == "tgt":
-            text_field, img_field = "tgt_text", "tgt_img_path"
-        else:
-            raise ValueError("In --dataset_mode eval, --side must be 'qry' or 'tgt'")
-        datasets = [
-            EvalDataset(
-                data_args=data_args,
-                model_args=model_args,
-                subset=subset,
-                text_field=text_field,
-                img_path_field=img_field,
-            )
-            for subset in data_args.subset_name
-        ]
-        dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
-        collator = CleanEvalCollator(processor=processor, model_args=model_args, data_args=data_args)
+def build_subset_loader(
+    subset: str,
+    args,
+    model_args: ModelArguments,
+    data_args: DataArguments,
+    collator: CleanEvalCollator,
+):
+    if args.side == "qry":
+        text_field, img_field = "qry_text", "qry_img_path"
+        mod_instruction = None
     else:
-        raise ValueError(f"Unknown dataset_mode: {args.dataset_mode}")
+        text_field, img_field = "tgt_text", "tgt_img_path"
+        mod_instruction = POS_MOD_DICT.get(subset, None) if data_args.tgt_prefix_mod else None
 
+    dataset = EvalDataset(
+        data_args=data_args,
+        model_args=model_args,
+        subset=subset,
+        text_field=text_field,
+        img_path_field=img_field,
+        mod_instruction=mod_instruction,
+    )
     total_len = len(dataset)
     if total_len == 0:
-        raise ValueError("Dataset is empty.")
+        raise ValueError(f"Eval subset {subset!r} is empty.")
 
     target_count = total_len
     if args.max_samples > 0:
@@ -269,13 +364,7 @@ def compute_sample_layer_cosines(
     item: Dict[str, torch.Tensor],
     eps: float = 1e-8,
 ) -> Dict[str, Optional[torch.Tensor]]:
-    """Compute same-layer and next-layer-EOS cosines for a single sample.
-
-    Expected shapes from ``extract_modality_tokens``:
-      - item["image"]:      [L, N_v, D]
-      - item["text"]:       [L, N_t, D]
-      - item["last_token"]: [L, D]
-    """
+    """Compute same-layer and next-layer-EOS cosines for a single sample."""
     eos = item["last_token"].float()  # [L, D]
     num_layers = eos.size(0)
     eos_norm = F.normalize(eos, p=2, dim=-1, eps=eps)
@@ -333,9 +422,8 @@ def format_val(arr: Optional[Sequence[float]], idx: int) -> str:
     return f"{arr[idx]:8.4f}"
 
 
-def print_summary_table(summary: Dict) -> None:
-    num_layers = summary["num_layers"]
-    m = summary["metrics"]
+def print_summary_table(title: str, num_layers: int, group_dict: Dict) -> None:
+    m = group_dict["metrics"]
     img_same = m["img_to_eos_same"]["mean"]
     txt_same = m["txt_to_eos_same"]["mean"]
     img_next = m["img_to_eos_next"]["mean"]
@@ -343,7 +431,7 @@ def print_summary_table(summary: Dict) -> None:
     img_txt = m["img_to_txt_same"]["mean"]
     eos_next = m["eos_to_eos_next"]["mean"]
 
-    print("\nLayer-wise Cosine Similarity Summary (layer 0 = transformer block 1):")
+    print(f"\n{title} (layer 0 = transformer block 1):")
     header = (
         f"{'Layer':>5} | {'cos(img_l,eos_l)':>16} | {'cos(txt_l,eos_l)':>16} | "
         f"{'cos(img_l,eos_l+1)':>18} | {'cos(txt_l,eos_l+1)':>18} | "
@@ -361,15 +449,8 @@ def print_summary_table(summary: Dict) -> None:
 
 def save_csv(csv_path: Path, summary: Dict) -> None:
     num_layers = summary["num_layers"]
-    m = summary["metrics"]
-
-    def _get(metric_name: str, stat: str, idx: int):
-        values = m[metric_name][stat]
-        if values is None or idx >= len(values):
-            return ""
-        return f"{values[idx]:.6f}"
-
     fieldnames = [
+        "subset",
         "layer_idx",
         "next_eos_layer_idx",
         "img_to_eos_same_mean",
@@ -385,33 +466,45 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
         "eos_to_eos_next_mean",
         "eos_to_eos_next_std",
     ]
+
+    groups = [("ALL", summary["overall"])] + list(summary["per_subset"].items())
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
-        for l in range(num_layers):
-            writer.writerow(
-                {
-                    "layer_idx": l,
-                    "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
-                    "img_to_eos_same_mean": _get("img_to_eos_same", "mean", l),
-                    "img_to_eos_same_std": _get("img_to_eos_same", "std", l),
-                    "txt_to_eos_same_mean": _get("txt_to_eos_same", "mean", l),
-                    "txt_to_eos_same_std": _get("txt_to_eos_same", "std", l),
-                    "img_to_eos_next_mean": _get("img_to_eos_next", "mean", l),
-                    "img_to_eos_next_std": _get("img_to_eos_next", "std", l),
-                    "txt_to_eos_next_mean": _get("txt_to_eos_next", "mean", l),
-                    "txt_to_eos_next_std": _get("txt_to_eos_next", "std", l),
-                    "img_to_txt_same_mean": _get("img_to_txt_same", "mean", l),
-                    "img_to_txt_same_std": _get("img_to_txt_same", "std", l),
-                    "eos_to_eos_next_mean": _get("eos_to_eos_next", "mean", l),
-                    "eos_to_eos_next_std": _get("eos_to_eos_next", "std", l),
-                }
-            )
+        for subset_name, group_dict in groups:
+            m = group_dict["metrics"]
+
+            def _get(metric_name: str, stat: str, idx: int):
+                values = m[metric_name][stat]
+                if values is None or idx >= len(values):
+                    return ""
+                return f"{values[idx]:.6f}"
+
+            for l in range(num_layers):
+                writer.writerow(
+                    {
+                        "subset": subset_name,
+                        "layer_idx": l,
+                        "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
+                        "img_to_eos_same_mean": _get("img_to_eos_same", "mean", l),
+                        "img_to_eos_same_std": _get("img_to_eos_same", "std", l),
+                        "txt_to_eos_same_mean": _get("txt_to_eos_same", "mean", l),
+                        "txt_to_eos_same_std": _get("txt_to_eos_same", "std", l),
+                        "img_to_eos_next_mean": _get("img_to_eos_next", "mean", l),
+                        "img_to_eos_next_std": _get("img_to_eos_next", "std", l),
+                        "txt_to_eos_next_mean": _get("txt_to_eos_next", "mean", l),
+                        "txt_to_eos_next_std": _get("txt_to_eos_next", "std", l),
+                        "img_to_txt_same_mean": _get("img_to_txt_same", "mean", l),
+                        "img_to_txt_same_std": _get("img_to_txt_same", "std", l),
+                        "eos_to_eos_next_mean": _get("eos_to_eos_next", "mean", l),
+                        "eos_to_eos_next_std": _get("eos_to_eos_next", "std", l),
+                    }
+                )
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Compute layer-wise cosine similarity between mean image/text tokens and EOS."
+        description="Compute layer-wise cosine similarity between mean image/text tokens and EOS on MMEB-eval subsets."
     )
     # Model options
     parser.add_argument("--model_name", required=True, help="HF model id or local model directory")
@@ -423,7 +516,7 @@ def parse_args():
     parser.add_argument(
         "--model_backbone",
         default=None,
-        help="Backbone name (e.g. llava_qwen2, qwen2_vl, qwen2_5_vl, qwen3_vl, llava_onevision, internvl_chat)",
+        help="Backbone name (llava_qwen2, qwen2_vl, qwen2_5_vl, qwen3_vl, llava_onevision, internvl_chat, ...)",
     )
     parser.add_argument("--model_type", default=None, help="Optional HF model_type override")
     parser.add_argument("--lora", type=str2bool, default=False, help="Whether to load LoRA weights")
@@ -434,37 +527,25 @@ def parse_args():
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "bf16", "float16", "fp16", "float32", "fp32"])
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
 
-    # Dataset options
-    parser.add_argument(
-        "--dataset_mode",
-        default="train",
-        choices=["train", "eval"],
-        help="'train' uses SingleDataset (MMEB-train / Flickr30k); 'eval' uses EvalDataset (MMEB-eval)",
-    )
-    parser.add_argument("--dataset_name", default="TIGER-Lab/MMEB-train")
+    # Eval dataset options
+    parser.add_argument("--dataset_name", default="TIGER-Lab/MMEB-eval")
     parser.add_argument(
         "--subsets",
         nargs="+",
-        default=["ImageNet_1K", "N24News", "HatefulMemes", "VOC2007", "SUN397"],
-        help="List of MMEB subsets (ignored for Flickr30k)",
+        default=["ImageNet-1K", "N24News", "HatefulMemes", "VOC2007", "SUN397"],
+        help="List of MMEB-eval subsets",
     )
-    parser.add_argument("--dataset_split", default="original", help="'original' for MMEB-train, 'test' for MMEB-eval/Flickr30k")
-    parser.add_argument("--image_dir", default="vlm2vec_train/MMEB-train")
-    parser.add_argument("--annotation_file", default=None, help="Optional Flickr30k CSV path")
+    parser.add_argument("--dataset_split", default="test")
+    parser.add_argument("--image_dir", default="eval_images/")
     parser.add_argument("--image_resolution", default="low", help="low | mid | high | tiny | none")
     parser.add_argument("--max_len", type=int, default=None)
-    parser.add_argument("--percent_data", type=float, default=1.0)
-    parser.add_argument(
-        "--side",
-        default="qry",
-        choices=["qry", "pos", "both", "tgt"],
-        help="Input side to analyze ('qry'/'pos'/'both' for train mode; 'qry'/'tgt' for eval mode)",
-    )
+    parser.add_argument("--side", default="qry", choices=["qry", "tgt"], help="Eval side to analyze: qry or tgt")
+    parser.add_argument("--tgt_prefix_mod", type=str2bool, default=True, help="Apply POS_MOD_DICT prefix when --side tgt")
 
     # Inference & output options
-    parser.add_argument("--batch_size", type=int, default=4)
-    parser.add_argument("--max_batches", type=int, default=10, help="0 = run all batches")
-    parser.add_argument("--max_samples", type=int, default=0, help="0 = no sample cap")
+    parser.add_argument("--batch_size", type=int, default=8)
+    parser.add_argument("--max_batches", type=int, default=0, help="Max batches per subset (0 = all batches)")
+    parser.add_argument("--max_samples", type=int, default=0, help="Max samples per subset (0 = all samples)")
     parser.add_argument("--shuffle", type=str2bool, default=True, help="Randomly subsample when max_batches/max_samples > 0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num_workers", type=int, default=0)
@@ -488,7 +569,7 @@ def parse_args():
     )
     parser.add_argument(
         "--output_prefix",
-        default="layer_cosine_analysis/results/layer_cosine",
+        default="layer_cosine_analysis/results/eval_layer_cosine",
         help="Output path prefix; writes <prefix>.json and <prefix>.csv",
     )
     return parser.parse_args()
@@ -507,7 +588,6 @@ def main() -> None:
     device = torch.device(args.device)
     dtype = resolve_dtype(args.dtype, device)
 
-    # Auto-detect backbone if not provided.
     backbone = args.model_backbone
     if not backbone:
         cfg_source = args.checkpoint_path or args.model_name
@@ -531,14 +611,13 @@ def main() -> None:
         subset_name=args.subsets,
         dataset_split=args.dataset_split,
         image_dir=args.image_dir,
-        annotation_file=args.annotation_file,
         image_resolution=args.image_resolution,
         max_len=args.max_len,
-        percent_data=args.percent_data,
+        tgt_prefix_mod=args.tgt_prefix_mod,
     )
 
     processor = safe_load_processor(model_args, data_args)
-    loader, total_samples = build_dataloader(args, model_args, data_args, processor)
+    collator = CleanEvalCollator(processor=processor, model_args=model_args, data_args=data_args)
 
     print(
         f"Loading model: {args.model_name} "
@@ -547,33 +626,23 @@ def main() -> None:
     model = MMEBModel.load(model_args, is_trainable=False)
     model = model.to(device=device, dtype=dtype).eval()
     padding_side = resolve_padding_side(model, processor)
-    print(f"Resolved padding_side={padding_side} | samples_to_infer={total_samples}")
+    print(f"Resolved padding_side={padding_side} | eval subsets={args.subsets}")
 
-    stats = {
-        "img_to_eos_same": RunningTensorStats(),
-        "txt_to_eos_same": RunningTensorStats(),
-        "img_to_eos_next": RunningTensorStats(),
-        "txt_to_eos_next": RunningTensorStats(),
-        "img_to_txt_same": RunningTensorStats(),
-        "eos_to_eos_next": RunningTensorStats(),
-        "img_to_eos_matrix": RunningTensorStats(),
-        "txt_to_eos_matrix": RunningTensorStats(),
-    }
-
-    num_layers: Optional[int] = None
-    total_seen = 0
-    skipped_missing_modality = 0
+    overall_acc = GroupAccumulator(save_cross_layer_matrix=args.save_cross_layer_matrix)
+    subset_accs: Dict[str, GroupAccumulator] = {}
     per_sample_records: List[Dict] = []
+    num_layers: Optional[int] = None
 
-    sides = ("qry", "pos") if (args.dataset_mode == "train" and args.side == "both") else (args.side,)
     use_autocast = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
 
     with torch.inference_mode():
-        for batch_idx, batch in enumerate(tqdm(loader, desc="Infer layer cosines")):
-            for side in sides:
-                model_inputs = batch[side] if args.dataset_mode == "train" else batch
-                encoded_dirs = batch.get("encoded_dir") if isinstance(batch, Mapping) else None
-                model_inputs_dev = to_device(model_inputs, device)
+        for subset in args.subsets:
+            loader, target_count = build_subset_loader(subset, args, model_args, data_args, collator)
+            sub_acc = GroupAccumulator(save_cross_layer_matrix=args.save_cross_layer_matrix)
+            subset_accs[subset] = sub_acc
+
+            for batch_idx, batch in enumerate(tqdm(loader, desc=f"Eval [{subset}] ({target_count} samples)")):
+                model_inputs_dev = to_device(batch, device)
 
                 with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
                     output = model.encode_input(model_inputs_dev)
@@ -596,7 +665,6 @@ def main() -> None:
                 )
 
                 for sample_i, item in enumerate(extracted):
-                    total_seen += 1
                     sample_cos = compute_sample_layer_cosines(item)
 
                     if num_layers is None:
@@ -606,59 +674,40 @@ def main() -> None:
                             f"Inconsistent layer count: expected {num_layers}, got {sample_cos['num_layers']}"
                         )
 
-                    has_img = sample_cos["num_image_tokens"] > 0
-                    has_txt = sample_cos["num_text_tokens"] > 0
-                    if args.require_both_modalities and not (has_img and has_txt):
-                        skipped_missing_modality += 1
-                        continue
+                    kept = sub_acc.add_sample(sample_cos, require_both=args.require_both_modalities)
+                    overall_acc.add_sample(sample_cos, require_both=args.require_both_modalities)
 
-                    for key in (
-                        "img_to_eos_same",
-                        "txt_to_eos_same",
-                        "img_to_eos_next",
-                        "txt_to_eos_next",
-                        "img_to_txt_same",
-                        "eos_to_eos_next",
-                    ):
-                        if sample_cos[key] is not None:
-                            stats[key].update(sample_cos[key])
-
-                    if args.save_cross_layer_matrix:
-                        if sample_cos["img_to_eos_matrix"] is not None:
-                            stats["img_to_eos_matrix"].update(sample_cos["img_to_eos_matrix"])
-                        if sample_cos["txt_to_eos_matrix"] is not None:
-                            stats["txt_to_eos_matrix"].update(sample_cos["txt_to_eos_matrix"])
-
-                    if args.save_per_sample:
-                        record = {
-                            "batch_idx": batch_idx,
-                            "sample_idx": sample_i,
-                            "side": side,
-                            "encoded_dir": encoded_dirs[sample_i] if encoded_dirs else None,
-                            "num_image_tokens": sample_cos["num_image_tokens"],
-                            "num_text_tokens": sample_cos["num_text_tokens"],
-                            "img_to_eos_same": (
-                                sample_cos["img_to_eos_same"].detach().clone().cpu()
-                                if sample_cos["img_to_eos_same"] is not None
-                                else None
-                            ),
-                            "txt_to_eos_same": (
-                                sample_cos["txt_to_eos_same"].detach().clone().cpu()
-                                if sample_cos["txt_to_eos_same"] is not None
-                                else None
-                            ),
-                            "img_to_eos_next": (
-                                sample_cos["img_to_eos_next"].detach().clone().cpu()
-                                if sample_cos["img_to_eos_next"] is not None
-                                else None
-                            ),
-                            "txt_to_eos_next": (
-                                sample_cos["txt_to_eos_next"].detach().clone().cpu()
-                                if sample_cos["txt_to_eos_next"] is not None
-                                else None
-                            ),
-                        }
-                        per_sample_records.append(record)
+                    if kept and args.save_per_sample:
+                        per_sample_records.append(
+                            {
+                                "subset": subset,
+                                "batch_idx": batch_idx,
+                                "sample_idx": sample_i,
+                                "side": args.side,
+                                "num_image_tokens": sample_cos["num_image_tokens"],
+                                "num_text_tokens": sample_cos["num_text_tokens"],
+                                "img_to_eos_same": (
+                                    sample_cos["img_to_eos_same"].detach().clone().cpu()
+                                    if sample_cos["img_to_eos_same"] is not None
+                                    else None
+                                ),
+                                "txt_to_eos_same": (
+                                    sample_cos["txt_to_eos_same"].detach().clone().cpu()
+                                    if sample_cos["txt_to_eos_same"] is not None
+                                    else None
+                                ),
+                                "img_to_eos_next": (
+                                    sample_cos["img_to_eos_next"].detach().clone().cpu()
+                                    if sample_cos["img_to_eos_next"] is not None
+                                    else None
+                                ),
+                                "txt_to_eos_next": (
+                                    sample_cos["txt_to_eos_next"].detach().clone().cpu()
+                                    if sample_cos["txt_to_eos_next"] is not None
+                                    else None
+                                ),
+                            }
+                        )
 
                 del output, image_features, attention_matrix, output_hidden_states, extracted, model_inputs_dev
                 if device.type == "cuda":
@@ -675,11 +724,11 @@ def main() -> None:
             "lora": args.lora,
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
-            "dataset_mode": args.dataset_mode,
             "dataset_name": args.dataset_name,
             "subsets": args.subsets,
             "dataset_split": args.dataset_split,
             "side": args.side,
+            "tgt_prefix_mod": args.tgt_prefix_mod,
             "image_resolution": args.image_resolution,
             "batch_size": args.batch_size,
             "max_batches": args.max_batches,
@@ -691,36 +740,9 @@ def main() -> None:
             ),
         },
         "num_layers": num_layers,
-        "counts": {
-            "total_seen": total_seen,
-            "skipped_missing_modality": skipped_missing_modality,
-            "img_samples": stats["img_to_eos_same"].count,
-            "txt_samples": stats["txt_to_eos_same"].count,
-            "both_modalities_samples": stats["img_to_txt_same"].count,
-        },
-        "metrics": {
-            key: {
-                "count": stats[key].count,
-                "mean": stats[key].mean_list(),
-                "std": stats[key].std_list(),
-            }
-            for key in (
-                "img_to_eos_same",
-                "txt_to_eos_same",
-                "img_to_eos_next",
-                "txt_to_eos_next",
-                "img_to_txt_same",
-                "eos_to_eos_next",
-            )
-        },
+        "overall": overall_acc.to_dict(),
+        "per_subset": {name: acc.to_dict() for name, acc in subset_accs.items()},
     }
-
-    if args.save_cross_layer_matrix:
-        summary["cross_layer_matrices"] = {
-            "description": "Entry [l][k] = mean over samples of cos(mean_modality_tokens[l], eos[k]).",
-            "img_to_eos_mean": stats["img_to_eos_matrix"].mean_list(),
-            "txt_to_eos_mean": stats["txt_to_eos_matrix"].mean_list(),
-        }
 
     prefix = Path(args.output_prefix)
     prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -735,9 +757,11 @@ def main() -> None:
         torch.save(per_sample_records, pt_path)
         print(f"Saved per-sample tensors: {pt_path}")
 
-    print_summary_table(summary)
-    print(f"\nCounts: {summary['counts']}")
-    print(f"Saved JSON: {json_path}")
+    print_summary_table("OVERALL (ALL SUBSETS)", num_layers, summary["overall"])
+    print("\nPer-subset counts:")
+    for name, data in summary["per_subset"].items():
+        print(f"  {name}: {data['counts']}")
+    print(f"\nSaved JSON: {json_path}")
     print(f"Saved CSV : {csv_path}")
 
 
