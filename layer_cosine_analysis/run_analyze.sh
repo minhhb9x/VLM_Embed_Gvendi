@@ -35,7 +35,7 @@ SUBSETS=(
 SIDE="qry"                  # qry (image+text) | tgt
 BATCH_SIZE=8
 MAX_BATCHES=0               # 0 = chạy hết từng subset; >0 = giới hạn số batch mỗi subset
-IMAGE_RESOLUTION="low"
+IMAGE_RESOLUTION=""
 OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_eval_cls"
 
 # ====== Run ======
