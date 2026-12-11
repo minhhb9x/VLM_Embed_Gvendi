@@ -3,7 +3,9 @@ on MMEB-eval subsets.
 
 Uses ``src.criterions.utils.extract_modality_tokens`` to split hidden states per
 layer into image tokens, text tokens, and the final valid (EOS) token, then
-computes for each eval subset and overall (ALL):
+computes for each eval subset and overall (ALL), across requested norm modes
+(``raw``, ``post_norm``, ``pre_norm``) and both ``uncentered`` and
+dataset-``centered`` (outlier / common-mode removed) representations:
   1. Same-layer cosine:
        cos(mean(image_tokens[l]), eos[l])        for l = 0 .. L-1
        cos(mean(text_tokens[l]),  eos[l])        for l = 0 .. L-1
@@ -15,6 +17,15 @@ computes for each eval subset and overall (ALL):
        cos(eos[l], eos[l + 1])
        cos(mean(image_tokens[l]), eos[k])        for all (l, k)
        cos(mean(text_tokens[l]),  eos[k])        for all (l, k)
+
+Norm modes (all computed in a SINGLE forward pass per batch):
+  - ``raw``      : HuggingFace default hidden_states (layers 0..L-2 pre-norm,
+                   layer L-1 post-norm).
+  - ``post_norm``: applies the model's final RMSNorm/LayerNorm to every token of
+                   layers 0..L-2 before pooling (layer L-1 is already post-norm),
+                   so all L layers share the final post-norm embedding space.
+  - ``pre_norm`` : captures layer L-1 immediately BEFORE the final norm via a
+                   forward pre-hook, so all L layers share the pre-norm space.
 
 Layer index ``l = 0 .. L-1`` follows ``extract_modality_tokens`` (excludes the
 initial token embedding layer, so ``l = 0`` is transformer block 1).
@@ -29,7 +40,7 @@ import random
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Allow running from either repository root or inside layer_cosine_analysis/.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +48,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Subset
@@ -94,6 +106,8 @@ METRIC_KEYS = (
     "eos_to_eos_next",
 )
 
+VALID_NORM_MODES = ("raw", "post_norm", "pre_norm")
+
 
 def str2bool(value: str | bool) -> bool:
     if isinstance(value, bool):
@@ -116,6 +130,64 @@ def to_device(obj, device: torch.device):
     if hasattr(obj, "to") and callable(obj.to):
         return obj.to(device)
     return obj
+
+
+def find_final_norm(model: MMEBModel) -> Tuple[Optional[str], Optional[nn.Module]]:
+    """Locate the LLM's final RMSNorm/LayerNorm module across supported VLM backbones."""
+    root = model.encoder
+    while hasattr(root, "get_base_model"):
+        base = root.get_base_model()
+        if base is root:
+            break
+        root = base
+
+    candidate_paths = [
+        ("model", "language_model", "model", "norm"),
+        ("model", "language_model", "norm"),
+        ("language_model", "model", "norm"),
+        ("language_model", "norm"),
+        ("model", "norm"),
+        ("norm",),
+    ]
+    for path in candidate_paths:
+        cur = root
+        found = True
+        for attr in path:
+            if not hasattr(cur, attr):
+                found = False
+                break
+            cur = getattr(cur, attr)
+        if found and isinstance(cur, nn.Module) and not isinstance(cur, nn.Identity):
+            return ".".join(path), cur
+    return None, None
+
+
+def apply_final_norm_to_earlier_layers(
+    tokens: torch.Tensor,
+    final_norm: nn.Module,
+) -> torch.Tensor:
+    """Apply final_norm to layers 0..L-2 per token; keep layer L-1 unchanged (already normed)."""
+    if tokens.size(0) <= 1 or tokens.numel() == 0:
+        return tokens
+    prev = tokens[:-1]
+    param = next(final_norm.parameters(), None)
+    target_device = param.device if param is not None else prev.device
+    target_dtype = param.dtype if param is not None else prev.dtype
+    normed_prev = final_norm(prev.to(device=target_device, dtype=target_dtype))
+    normed_prev = normed_prev.to(device=tokens.device, dtype=tokens.dtype)
+    return torch.cat([normed_prev, tokens[-1:]], dim=0)
+
+
+def convert_item_to_post_norm(
+    item: Dict[str, torch.Tensor],
+    final_norm: nn.Module,
+) -> Dict[str, torch.Tensor]:
+    """Return a post-norm copy of an extracted sample dict (per-token norm before mean)."""
+    return {
+        "image": apply_final_norm_to_earlier_layers(item["image"], final_norm),
+        "text": apply_final_norm_to_earlier_layers(item["text"], final_norm),
+        "last_token": apply_final_norm_to_earlier_layers(item["last_token"], final_norm),
+    }
 
 
 class RunningTensorStats:
@@ -150,17 +222,117 @@ class RunningTensorStats:
         return var.sqrt().tolist()
 
 
-class GroupAccumulator:
-    """Tracks counts and RunningTensorStats for one subset or overall."""
+def compute_centered_summary(
+    samples: List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]],
+    total_seen: int,
+    skipped_missing_modality: int,
+    save_cross_layer_matrix: bool = True,
+    eps: float = 1e-8,
+) -> Dict:
+    """Compute dataset-centered cosine stats across all collected samples.
 
-    def __init__(self, save_cross_layer_matrix: bool = True) -> None:
+    Per-modality centering subtracts the across-sample mean vector at each layer:
+        v_tilde[i, l] = v[i, l] - mean_j v[j, l]
+        t_tilde[i, l] = t[i, l] - mean_j t[j, l]
+        e_tilde[i, l] = e[i, l] - mean_j e[j, l]
+    removing shared outlier / common-mode directions before measuring cosine.
+    """
+    metrics: Dict[str, Dict] = {
+        k: {"count": 0, "mean": None, "std": None} for k in METRIC_KEYS
+    }
+    img_mat_mean = None
+    txt_mat_mean = None
+
+    def _pack_stats(values: torch.Tensor) -> Dict:
+        # values: [N, ...] in float64
+        return {
+            "count": int(values.size(0)),
+            "mean": values.mean(dim=0).tolist(),
+            "std": values.std(dim=0, correction=0).tolist(),
+        }
+
+    # 1. Image <-> EOS
+    img_pairs = [(v, e) for v, _, e in samples if v is not None]
+    if len(img_pairs) >= 2:
+        V = torch.stack([v for v, _ in img_pairs], dim=0).double()  # [N, L, D]
+        E = torch.stack([e for _, e in img_pairs], dim=0).double()  # [N, L, D]
+        Vn = F.normalize(V - V.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        En = F.normalize(E - E.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        mats = torch.einsum("nld,nkd->nlk", Vn, En)  # [N, L, L]
+        metrics["img_to_eos_same"] = _pack_stats(mats.diagonal(offset=0, dim1=1, dim2=2))
+        if V.size(1) > 1:
+            metrics["img_to_eos_next"] = _pack_stats(mats.diagonal(offset=1, dim1=1, dim2=2))
+        if save_cross_layer_matrix:
+            img_mat_mean = mats.mean(dim=0).tolist()
+
+    # 2. Text <-> EOS
+    txt_pairs = [(t, e) for _, t, e in samples if t is not None]
+    if len(txt_pairs) >= 2:
+        T = torch.stack([t for t, _ in txt_pairs], dim=0).double()
+        E = torch.stack([e for _, e in txt_pairs], dim=0).double()
+        Tn = F.normalize(T - T.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        En = F.normalize(E - E.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        mats = torch.einsum("nld,nkd->nlk", Tn, En)  # [N, L, L]
+        metrics["txt_to_eos_same"] = _pack_stats(mats.diagonal(offset=0, dim1=1, dim2=2))
+        if T.size(1) > 1:
+            metrics["txt_to_eos_next"] = _pack_stats(mats.diagonal(offset=1, dim1=1, dim2=2))
+        if save_cross_layer_matrix:
+            txt_mat_mean = mats.mean(dim=0).tolist()
+
+    # 3. Image <-> Text (same layer)
+    both_pairs = [(v, t) for v, t, _ in samples if v is not None and t is not None]
+    if len(both_pairs) >= 2:
+        V = torch.stack([v for v, _ in both_pairs], dim=0).double()
+        T = torch.stack([t for _, t in both_pairs], dim=0).double()
+        Vn = F.normalize(V - V.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        Tn = F.normalize(T - T.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+        metrics["img_to_txt_same"] = _pack_stats((Vn * Tn).sum(dim=-1))
+
+    # 4. EOS[l] <-> EOS[l+1]
+    if len(samples) >= 2:
+        E_all = torch.stack([e for _, _, e in samples], dim=0).double()
+        if E_all.size(1) > 1:
+            En_all = F.normalize(E_all - E_all.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
+            metrics["eos_to_eos_next"] = _pack_stats((En_all[:, :-1] * En_all[:, 1:]).sum(dim=-1))
+
+    result = {
+        "counts": {
+            "total_seen": total_seen,
+            "skipped_missing_modality": skipped_missing_modality,
+            "img_samples": metrics["img_to_eos_same"]["count"],
+            "txt_samples": metrics["txt_to_eos_same"]["count"],
+            "both_modalities_samples": metrics["img_to_txt_same"]["count"],
+        },
+        "metrics": metrics,
+    }
+    if save_cross_layer_matrix:
+        result["cross_layer_matrices"] = {
+            "description": (
+                "Entry [l][k] = mean over samples of cos(centered_mean_modality[l], centered_eos[k])."
+            ),
+            "img_to_eos_mean": img_mat_mean,
+            "txt_to_eos_mean": txt_mat_mean,
+        }
+    return result
+
+
+class GroupAccumulator:
+    """Tracks uncentered stats and optional dataset-centered pooled vectors."""
+
+    def __init__(
+        self,
+        save_cross_layer_matrix: bool = True,
+        compute_centered: bool = True,
+    ) -> None:
         self.save_cross_layer_matrix = save_cross_layer_matrix
+        self.compute_centered = compute_centered
         self.total_seen = 0
         self.skipped_missing_modality = 0
         self.stats: Dict[str, RunningTensorStats] = {k: RunningTensorStats() for k in METRIC_KEYS}
         if save_cross_layer_matrix:
             self.stats["img_to_eos_matrix"] = RunningTensorStats()
             self.stats["txt_to_eos_matrix"] = RunningTensorStats()
+        self.centered_samples: List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]] = []
 
     def add_sample(self, sample_cos: Dict[str, Optional[torch.Tensor]], require_both: bool) -> bool:
         self.total_seen += 1
@@ -179,9 +351,21 @@ class GroupAccumulator:
                 self.stats["img_to_eos_matrix"].update(sample_cos["img_to_eos_matrix"])
             if sample_cos["txt_to_eos_matrix"] is not None:
                 self.stats["txt_to_eos_matrix"].update(sample_cos["txt_to_eos_matrix"])
+
+        if self.compute_centered:
+            img_m = sample_cos["img_mean"]
+            txt_m = sample_cos["txt_mean"]
+            eos_v = sample_cos["eos"]
+            self.centered_samples.append(
+                (
+                    img_m.detach().cpu() if img_m is not None and img_m.device.type != "cpu" else img_m,
+                    txt_m.detach().cpu() if txt_m is not None and txt_m.device.type != "cpu" else txt_m,
+                    eos_v.detach().cpu() if eos_v.device.type != "cpu" else eos_v,
+                )
+            )
         return True
 
-    def to_dict(self) -> Dict:
+    def to_uncentered_dict(self) -> Dict:
         result = {
             "counts": {
                 "total_seen": self.total_seen,
@@ -206,6 +390,17 @@ class GroupAccumulator:
                 "txt_to_eos_mean": self.stats["txt_to_eos_matrix"].mean_list(),
             }
         return result
+
+    def to_dict(self) -> Dict:
+        out = {"uncentered": self.to_uncentered_dict()}
+        if self.compute_centered:
+            out["centered"] = compute_centered_summary(
+                self.centered_samples,
+                total_seen=self.total_seen,
+                skipped_missing_modality=self.skipped_missing_modality,
+                save_cross_layer_matrix=self.save_cross_layer_matrix,
+            )
+        return out
 
 
 class CleanEvalCollator:
@@ -364,7 +559,7 @@ def compute_sample_layer_cosines(
     item: Dict[str, torch.Tensor],
     eps: float = 1e-8,
 ) -> Dict[str, Optional[torch.Tensor]]:
-    """Compute same-layer and next-layer-EOS cosines for a single sample."""
+    """Compute same-layer and next-layer-EOS cosines + pooled vectors for a single sample."""
     eos = item["last_token"].float()  # [L, D]
     num_layers = eos.size(0)
     eos_norm = F.normalize(eos, p=2, dim=-1, eps=eps)
@@ -375,6 +570,8 @@ def compute_sample_layer_cosines(
     has_img = img_tokens.size(1) > 0
     has_txt = txt_tokens.size(1) > 0
 
+    img_mean = None
+    txt_mean = None
     img_norm = None
     txt_norm = None
 
@@ -382,6 +579,9 @@ def compute_sample_layer_cosines(
         "num_layers": num_layers,
         "num_image_tokens": int(img_tokens.size(1)),
         "num_text_tokens": int(txt_tokens.size(1)),
+        "img_mean": None,
+        "txt_mean": None,
+        "eos": eos.detach().cpu(),
         "img_to_eos_same": None,
         "img_to_eos_next": None,
         "img_to_eos_matrix": None,
@@ -394,6 +594,7 @@ def compute_sample_layer_cosines(
 
     if has_img:
         img_mean = img_tokens.float().mean(dim=1)  # [L, D]
+        out["img_mean"] = img_mean.detach().cpu()
         img_norm = F.normalize(img_mean, p=2, dim=-1, eps=eps)
         img_eos_mat = img_norm @ eos_norm.T  # [L, L]: entry (l, k) = cos(mean_img[l], eos[k])
         out["img_to_eos_matrix"] = img_eos_mat
@@ -403,6 +604,7 @@ def compute_sample_layer_cosines(
 
     if has_txt:
         txt_mean = txt_tokens.float().mean(dim=1)  # [L, D]
+        out["txt_mean"] = txt_mean.detach().cpu()
         txt_norm = F.normalize(txt_mean, p=2, dim=-1, eps=eps)
         txt_eos_mat = txt_norm @ eos_norm.T  # [L, L]: entry (l, k) = cos(mean_txt[l], eos[k])
         out["txt_to_eos_matrix"] = txt_eos_mat
@@ -422,8 +624,8 @@ def format_val(arr: Optional[Sequence[float]], idx: int) -> str:
     return f"{arr[idx]:8.4f}"
 
 
-def print_summary_table(title: str, num_layers: int, group_dict: Dict) -> None:
-    m = group_dict["metrics"]
+def print_summary_table(title: str, num_layers: int, stats_dict: Dict) -> None:
+    m = stats_dict["metrics"]
     img_same = m["img_to_eos_same"]["mean"]
     txt_same = m["txt_to_eos_same"]["mean"]
     img_next = m["img_to_eos_next"]["mean"]
@@ -451,6 +653,8 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
     num_layers = summary["num_layers"]
     fieldnames = [
         "subset",
+        "norm_mode",
+        "centering",
         "layer_idx",
         "next_eos_layer_idx",
         "img_to_eos_same_mean",
@@ -471,35 +675,39 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
-        for subset_name, group_dict in groups:
-            m = group_dict["metrics"]
+        for subset_name, modes_dict in groups:
+            for norm_mode, centering_dict in modes_dict.items():
+                for centering_name, stats_dict in centering_dict.items():
+                    m = stats_dict["metrics"]
 
-            def _get(metric_name: str, stat: str, idx: int):
-                values = m[metric_name][stat]
-                if values is None or idx >= len(values):
-                    return ""
-                return f"{values[idx]:.6f}"
+                    def _get(metric_name: str, stat: str, idx: int):
+                        values = m[metric_name][stat]
+                        if values is None or idx >= len(values):
+                            return ""
+                        return f"{values[idx]:.6f}"
 
-            for l in range(num_layers):
-                writer.writerow(
-                    {
-                        "subset": subset_name,
-                        "layer_idx": l,
-                        "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
-                        "img_to_eos_same_mean": _get("img_to_eos_same", "mean", l),
-                        "img_to_eos_same_std": _get("img_to_eos_same", "std", l),
-                        "txt_to_eos_same_mean": _get("txt_to_eos_same", "mean", l),
-                        "txt_to_eos_same_std": _get("txt_to_eos_same", "std", l),
-                        "img_to_eos_next_mean": _get("img_to_eos_next", "mean", l),
-                        "img_to_eos_next_std": _get("img_to_eos_next", "std", l),
-                        "txt_to_eos_next_mean": _get("txt_to_eos_next", "mean", l),
-                        "txt_to_eos_next_std": _get("txt_to_eos_next", "std", l),
-                        "img_to_txt_same_mean": _get("img_to_txt_same", "mean", l),
-                        "img_to_txt_same_std": _get("img_to_txt_same", "std", l),
-                        "eos_to_eos_next_mean": _get("eos_to_eos_next", "mean", l),
-                        "eos_to_eos_next_std": _get("eos_to_eos_next", "std", l),
-                    }
-                )
+                    for l in range(num_layers):
+                        writer.writerow(
+                            {
+                                "subset": subset_name,
+                                "norm_mode": norm_mode,
+                                "centering": centering_name,
+                                "layer_idx": l,
+                                "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
+                                "img_to_eos_same_mean": _get("img_to_eos_same", "mean", l),
+                                "img_to_eos_same_std": _get("img_to_eos_same", "std", l),
+                                "txt_to_eos_same_mean": _get("txt_to_eos_same", "mean", l),
+                                "txt_to_eos_same_std": _get("txt_to_eos_same", "std", l),
+                                "img_to_eos_next_mean": _get("img_to_eos_next", "mean", l),
+                                "img_to_eos_next_std": _get("img_to_eos_next", "std", l),
+                                "txt_to_eos_next_mean": _get("txt_to_eos_next", "mean", l),
+                                "txt_to_eos_next_std": _get("txt_to_eos_next", "std", l),
+                                "img_to_txt_same_mean": _get("img_to_txt_same", "mean", l),
+                                "img_to_txt_same_std": _get("img_to_txt_same", "std", l),
+                                "eos_to_eos_next_mean": _get("eos_to_eos_next", "mean", l),
+                                "eos_to_eos_next_std": _get("eos_to_eos_next", "std", l),
+                            }
+                        )
 
 
 def parse_args():
@@ -542,6 +750,21 @@ def parse_args():
     parser.add_argument("--side", default="qry", choices=["qry", "tgt"], help="Eval side to analyze: qry or tgt")
     parser.add_argument("--tgt_prefix_mod", type=str2bool, default=True, help="Apply POS_MOD_DICT prefix when --side tgt")
 
+    # Analysis modes
+    parser.add_argument(
+        "--norm_modes",
+        nargs="+",
+        default=["raw", "post_norm", "pre_norm"],
+        choices=list(VALID_NORM_MODES),
+        help="Layer norm spaces to evaluate in a single forward pass",
+    )
+    parser.add_argument(
+        "--compute_centered",
+        type=str2bool,
+        default=True,
+        help="Also compute dataset-centered cosines (subtract per-layer across-sample mean to remove outliers)",
+    )
+
     # Inference & output options
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--max_batches", type=int, default=0, help="Max batches per subset (0 = all batches)")
@@ -581,6 +804,9 @@ def main() -> None:
         raise ValueError("--batch_size must be >= 1")
     if args.image_resolution and args.image_resolution.lower() == "none":
         args.image_resolution = None
+
+    # Deduplicate norm_modes preserving order.
+    requested_modes: List[str] = list(dict.fromkeys(args.norm_modes))
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -626,92 +852,178 @@ def main() -> None:
     model = MMEBModel.load(model_args, is_trainable=False)
     model = model.to(device=device, dtype=dtype).eval()
     padding_side = resolve_padding_side(model, processor)
-    print(f"Resolved padding_side={padding_side} | eval subsets={args.subsets}")
 
-    overall_acc = GroupAccumulator(save_cross_layer_matrix=args.save_cross_layer_matrix)
-    subset_accs: Dict[str, GroupAccumulator] = {}
+    final_norm_path, final_norm = find_final_norm(model)
+    active_modes: List[str] = []
+    for mode in requested_modes:
+        if mode in ("post_norm", "pre_norm") and final_norm is None:
+            print(f"[Warning] Final norm module not found for backbone={backbone}; skipping norm_mode='{mode}'.")
+            continue
+        active_modes.append(mode)
+    if not active_modes:
+        raise RuntimeError("No active norm_modes available to evaluate.")
+
+    print(
+        f"Resolved padding_side={padding_side} | final_norm={final_norm_path} | "
+        f"norm_modes={active_modes} | compute_centered={args.compute_centered} | "
+        f"eval subsets={args.subsets}"
+    )
+
+    overall_accs: Dict[str, GroupAccumulator] = {
+        mode: GroupAccumulator(
+            save_cross_layer_matrix=args.save_cross_layer_matrix,
+            compute_centered=args.compute_centered,
+        )
+        for mode in active_modes
+    }
+    subset_accs: Dict[str, Dict[str, GroupAccumulator]] = {}
     per_sample_records: List[Dict] = []
     num_layers: Optional[int] = None
 
     use_autocast = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
 
-    with torch.inference_mode():
-        for subset in args.subsets:
-            loader, target_count = build_subset_loader(subset, args, model_args, data_args, collator)
-            sub_acc = GroupAccumulator(save_cross_layer_matrix=args.save_cross_layer_matrix)
-            subset_accs[subset] = sub_acc
+    captured_pre_norm: Dict[str, Optional[torch.Tensor]] = {"tensor": None}
+    hook_handle = None
+    if "pre_norm" in active_modes and final_norm is not None:
+        def _capture_pre_norm_hook(_module, hook_args):
+            if hook_args and torch.is_tensor(hook_args[0]):
+                captured_pre_norm["tensor"] = hook_args[0].detach()
 
-            for batch_idx, batch in enumerate(tqdm(loader, desc=f"Eval [{subset}] ({target_count} samples)")):
-                model_inputs_dev = to_device(batch, device)
+        hook_handle = final_norm.register_forward_pre_hook(_capture_pre_norm_hook)
 
-                with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
-                    output = model.encode_input(model_inputs_dev)
-
-                if not isinstance(output, tuple) or len(output) != 4:
-                    raise RuntimeError(
-                        f"Backbone {backbone!r} returned unsupported encode_input output; "
-                        "expected (pooled_output, image_features, attention_matrix, output_hidden_states)."
+    try:
+        with torch.inference_mode():
+            for subset in args.subsets:
+                loader, target_count = build_subset_loader(subset, args, model_args, data_args, collator)
+                sub_mode_accs = {
+                    mode: GroupAccumulator(
+                        save_cross_layer_matrix=args.save_cross_layer_matrix,
+                        compute_centered=args.compute_centered,
                     )
-                _, image_features, attention_matrix, output_hidden_states = output
+                    for mode in active_modes
+                }
+                subset_accs[subset] = sub_mode_accs
 
-                extracted = extract_modality_tokens(
-                    processor,
-                    model_inputs_dev,
-                    image_features,
-                    attention_matrix,
-                    output_hidden_states,
-                    backbone,
-                    padding_side=padding_side,
-                )
+                for batch_idx, batch in enumerate(tqdm(loader, desc=f"Eval [{subset}] ({target_count} samples)")):
+                    model_inputs_dev = to_device(batch, device)
+                    captured_pre_norm["tensor"] = None
 
-                for sample_i, item in enumerate(extracted):
-                    sample_cos = compute_sample_layer_cosines(item)
+                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
+                        output = model.encode_input(model_inputs_dev)
 
-                    if num_layers is None:
-                        num_layers = sample_cos["num_layers"]
-                    elif sample_cos["num_layers"] != num_layers:
+                    if not isinstance(output, tuple) or len(output) != 4:
                         raise RuntimeError(
-                            f"Inconsistent layer count: expected {num_layers}, got {sample_cos['num_layers']}"
+                            f"Backbone {backbone!r} returned unsupported encode_input output; "
+                            "expected (pooled_output, image_features, attention_matrix, output_hidden_states)."
+                        )
+                    _, image_features, attention_matrix, output_hidden_states = output
+
+                    # Extract raw hidden states once; reuse for raw and post_norm.
+                    extracted_by_mode: Dict[str, List[Dict[str, torch.Tensor]]] = {}
+                    raw_extracted = None
+                    if "raw" in active_modes or "post_norm" in active_modes:
+                        raw_extracted = extract_modality_tokens(
+                            processor,
+                            model_inputs_dev,
+                            image_features,
+                            attention_matrix,
+                            output_hidden_states,
+                            backbone,
+                            padding_side=padding_side,
+                        )
+                        if "raw" in active_modes:
+                            extracted_by_mode["raw"] = raw_extracted
+                        if "post_norm" in active_modes and final_norm is not None:
+                            extracted_by_mode["post_norm"] = [
+                                convert_item_to_post_norm(item, final_norm)
+                                for item in raw_extracted
+                            ]
+
+                    if "pre_norm" in active_modes:
+                        pre_last = captured_pre_norm["tensor"]
+                        hs_tuple = getattr(output_hidden_states, "hidden_states", output_hidden_states)
+                        if pre_last is None or pre_last.shape != hs_tuple[-1].shape:
+                            raise RuntimeError(
+                                f"pre_norm hook mismatch: captured={None if pre_last is None else tuple(pre_last.shape)}, "
+                                f"expected={tuple(hs_tuple[-1].shape)}"
+                            )
+                        pre_hs = tuple(hs_tuple[:-1]) + (pre_last,)
+                        extracted_by_mode["pre_norm"] = extract_modality_tokens(
+                            processor,
+                            model_inputs_dev,
+                            image_features,
+                            attention_matrix,
+                            pre_hs,
+                            backbone,
+                            padding_side=padding_side,
                         )
 
-                    kept = sub_acc.add_sample(sample_cos, require_both=args.require_both_modalities)
-                    overall_acc.add_sample(sample_cos, require_both=args.require_both_modalities)
+                    for mode in active_modes:
+                        for sample_i, item in enumerate(extracted_by_mode[mode]):
+                            sample_cos = compute_sample_layer_cosines(item)
 
-                    if kept and args.save_per_sample:
-                        per_sample_records.append(
-                            {
-                                "subset": subset,
-                                "batch_idx": batch_idx,
-                                "sample_idx": sample_i,
-                                "side": args.side,
-                                "num_image_tokens": sample_cos["num_image_tokens"],
-                                "num_text_tokens": sample_cos["num_text_tokens"],
-                                "img_to_eos_same": (
-                                    sample_cos["img_to_eos_same"].detach().clone().cpu()
-                                    if sample_cos["img_to_eos_same"] is not None
-                                    else None
-                                ),
-                                "txt_to_eos_same": (
-                                    sample_cos["txt_to_eos_same"].detach().clone().cpu()
-                                    if sample_cos["txt_to_eos_same"] is not None
-                                    else None
-                                ),
-                                "img_to_eos_next": (
-                                    sample_cos["img_to_eos_next"].detach().clone().cpu()
-                                    if sample_cos["img_to_eos_next"] is not None
-                                    else None
-                                ),
-                                "txt_to_eos_next": (
-                                    sample_cos["txt_to_eos_next"].detach().clone().cpu()
-                                    if sample_cos["txt_to_eos_next"] is not None
-                                    else None
-                                ),
-                            }
-                        )
+                            if num_layers is None:
+                                num_layers = sample_cos["num_layers"]
+                            elif sample_cos["num_layers"] != num_layers:
+                                raise RuntimeError(
+                                    f"Inconsistent layer count: expected {num_layers}, got {sample_cos['num_layers']}"
+                                )
 
-                del output, image_features, attention_matrix, output_hidden_states, extracted, model_inputs_dev
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+                            kept = sub_mode_accs[mode].add_sample(
+                                sample_cos, require_both=args.require_both_modalities
+                            )
+                            overall_accs[mode].add_sample(
+                                sample_cos, require_both=args.require_both_modalities
+                            )
+
+                            if kept and args.save_per_sample:
+                                per_sample_records.append(
+                                    {
+                                        "subset": subset,
+                                        "norm_mode": mode,
+                                        "batch_idx": batch_idx,
+                                        "sample_idx": sample_i,
+                                        "side": args.side,
+                                        "num_image_tokens": sample_cos["num_image_tokens"],
+                                        "num_text_tokens": sample_cos["num_text_tokens"],
+                                        "img_to_eos_same": (
+                                            sample_cos["img_to_eos_same"].detach().clone().cpu()
+                                            if sample_cos["img_to_eos_same"] is not None
+                                            else None
+                                        ),
+                                        "txt_to_eos_same": (
+                                            sample_cos["txt_to_eos_same"].detach().clone().cpu()
+                                            if sample_cos["txt_to_eos_same"] is not None
+                                            else None
+                                        ),
+                                        "img_to_eos_next": (
+                                            sample_cos["img_to_eos_next"].detach().clone().cpu()
+                                            if sample_cos["img_to_eos_next"] is not None
+                                            else None
+                                        ),
+                                        "txt_to_eos_next": (
+                                            sample_cos["txt_to_eos_next"].detach().clone().cpu()
+                                            if sample_cos["txt_to_eos_next"] is not None
+                                            else None
+                                        ),
+                                    }
+                                )
+
+                    captured_pre_norm["tensor"] = None
+                    del (
+                        output,
+                        image_features,
+                        attention_matrix,
+                        output_hidden_states,
+                        extracted_by_mode,
+                        raw_extracted,
+                        model_inputs_dev,
+                    )
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+    finally:
+        if hook_handle is not None:
+            hook_handle.remove()
 
     if num_layers is None:
         raise RuntimeError("No samples were processed.")
@@ -724,6 +1036,9 @@ def main() -> None:
             "lora": args.lora,
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
+            "final_norm_module": final_norm_path,
+            "norm_modes": active_modes,
+            "compute_centered": args.compute_centered,
             "dataset_name": args.dataset_name,
             "subsets": args.subsets,
             "dataset_split": args.dataset_split,
@@ -740,8 +1055,11 @@ def main() -> None:
             ),
         },
         "num_layers": num_layers,
-        "overall": overall_acc.to_dict(),
-        "per_subset": {name: acc.to_dict() for name, acc in subset_accs.items()},
+        "overall": {mode: acc.to_dict() for mode, acc in overall_accs.items()},
+        "per_subset": {
+            subset_name: {mode: acc.to_dict() for mode, acc in mode_accs.items()}
+            for subset_name, mode_accs in subset_accs.items()
+        },
     }
 
     prefix = Path(args.output_prefix)
@@ -757,10 +1075,23 @@ def main() -> None:
         torch.save(per_sample_records, pt_path)
         print(f"Saved per-sample tensors: {pt_path}")
 
-    print_summary_table("OVERALL (ALL SUBSETS)", num_layers, summary["overall"])
-    print("\nPer-subset counts:")
-    for name, data in summary["per_subset"].items():
-        print(f"  {name}: {data['counts']}")
+    for mode in active_modes:
+        print_summary_table(
+            f"OVERALL [{mode} | uncentered]",
+            num_layers,
+            summary["overall"][mode]["uncentered"],
+        )
+        if args.compute_centered:
+            print_summary_table(
+                f"OVERALL [{mode} | centered]",
+                num_layers,
+                summary["overall"][mode]["centered"],
+            )
+
+    print("\nPer-subset counts (uncentered):")
+    first_mode = active_modes[0]
+    for name, modes_data in summary["per_subset"].items():
+        print(f"  {name}: {modes_data[first_mode]['uncentered']['counts']}")
     print(f"\nSaved JSON: {json_path}")
     print(f"Saved CSV : {csv_path}")
 

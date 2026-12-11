@@ -35,7 +35,11 @@ SUBSETS=(
 SIDE="qry"                  # qry (image+text) | tgt
 BATCH_SIZE=8
 MAX_BATCHES=0               # 0 = chạy hết từng subset; >0 = giới hạn số batch mỗi subset
-IMAGE_RESOLUTION=""
+IMAGE_RESOLUTION="low"
+
+# ====== Analysis modes (chạy trong 1 lần forward duy nhất) ======
+NORM_MODES=("raw" "post_norm" "pre_norm")
+COMPUTE_CENTERED="True"     # Tính thêm dataset-centered cosine (khử outlier/common-mode)
 OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_eval_cls"
 
 # ====== Run ======
@@ -58,6 +62,8 @@ python layer_cosine_analysis/analyze_layer_cosine.py \
   --image_dir "${IMAGE_DIR}" \
   --image_resolution "${IMAGE_RESOLUTION}" \
   --side "${SIDE}" \
+  --norm_modes "${NORM_MODES[@]}" \
+  --compute_centered "${COMPUTE_CENTERED}" \
   --batch_size "${BATCH_SIZE}" \
   --max_batches "${MAX_BATCHES}" \
   --require_both_modalities "True" \

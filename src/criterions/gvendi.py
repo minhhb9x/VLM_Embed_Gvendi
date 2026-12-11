@@ -26,7 +26,7 @@ class RademacherProjection(nn.Module):
             Pi  = (torch.randint(0, 2, (end - start, self.proj_dim),
                                  generator=rng, device=g.device,
                                  dtype=g.dtype) * 2 - 1)
-            out += g[:, start:end] @ Pi
+            out = out + g[:, start:end] @ Pi
         return out * self.scale
 
 class GVENDILoss(nn.Module):
@@ -54,8 +54,9 @@ class GVENDILoss(nn.Module):
             
     def _dist_gather_tensor(self, t: Tensor):
         t = t.contiguous()
-        all_tensors = [torch.empty_like(t) for _ in range(self.world_size)]
-        dist.all_gather(all_tensors, t)
+        t_detached = t.detach()
+        all_tensors = [torch.empty_like(t_detached) for _ in range(self.world_size)]
+        dist.all_gather(all_tensors, t_detached)
         all_tensors[self.process_rank] = t
         all_tensors = torch.cat(all_tensors, dim=0)
         return all_tensors
@@ -265,31 +266,67 @@ class GVENDILoss(nn.Module):
         teacher_pos_input = input_data['teacher_inputs']['pos']
 
         
-        batch_size = student_qry_input['input_ids'].size(0)
-
-        self._init_grad_(distiller)
+        if self.args.use_distill_grad_loss:
+            self._init_grad_(distiller)
 
         teacher_model.eval()
-        teacher_qry_output = teacher_model.encode_input(teacher_qry_input)
-        teacher_pos_output = teacher_model.encode_input(teacher_pos_input)
-        teacher_qry_reps, teacher_qry_image_features, teacher_qry_attention, teacher_qry_hidden_states = teacher_qry_output
-        teacher_pos_reps, teacher_pos_image_features, teacher_pos_attention, teacher_pos_hidden_states = teacher_pos_output
-        
-        student_qry_output = student_model.encode_input(student_qry_input)
-        student_pos_output = student_model.encode_input(student_pos_input)
-        student_qry_reps, student_qry_image_features, student_qry_attention, student_qry_hidden_states = student_qry_output
-        student_pos_reps, student_pos_image_features, student_pos_attention, student_pos_hidden_states = student_pos_output
-        
+        with torch.set_grad_enabled(bool(self.args.use_distill_grad_loss)):
+            teacher_qry_reps = teacher_model.encode_input(teacher_qry_input)[0]
+            teacher_pos_reps = teacher_model.encode_input(teacher_pos_input)[0]
+
+            if self.world_size > 1:
+                all_teacher_qry_reps = self._dist_gather_tensor(teacher_qry_reps)
+                all_teacher_pos_reps = self._dist_gather_tensor(teacher_pos_reps)
+            else:
+                all_teacher_qry_reps = teacher_qry_reps
+                all_teacher_pos_reps = teacher_pos_reps
+
+            Kt = None
+            if self.args.use_distill_grad_loss:
+                teacher_scores = teacher_model.compute_similarity(all_teacher_qry_reps, all_teacher_pos_reps)
+                teacher_scores = teacher_scores.view(all_teacher_qry_reps.size(0), -1) / self.distiller.temperature
+                teacher_target = torch.arange(teacher_scores.size(0), device=teacher_scores.device, dtype=torch.long)
+                teacher_target = teacher_target * (all_teacher_qry_reps.size(0) // all_teacher_pos_reps.size(0))
+                teacher_losses = F.cross_entropy(teacher_scores, teacher_target, reduction="none")
+
+                local_b = teacher_qry_reps.size(0)
+                start = self.process_rank * local_b
+                end = start + local_b
+                local_teacher_losses = teacher_losses[start:end]
+
+                teacher_grads = self._extract_grads(
+                    local_teacher_losses,
+                    self.teacher_grad_params,
+                    create_graph=False
+                ).detach()
+
+                with torch.no_grad():
+                    projected_teacher_grads = self._tea_rademacher_proj(teacher_grads)
+                    local_Gt = F.normalize(
+                        projected_teacher_grads.detach().float(),
+                        p=2, dim=-1, eps=1e-8
+                    )
+                    if self.world_size > 1:
+                        Gt = self._dist_gather_tensor(local_Gt)
+                    else:
+                        Gt = local_Gt
+                    Kt = Gt @ Gt.T
+
+                del teacher_scores, teacher_target, teacher_losses, local_teacher_losses, teacher_grads, projected_teacher_grads, local_Gt, Gt
+
+        all_teacher_qry_reps = all_teacher_qry_reps.detach()
+        all_teacher_pos_reps = all_teacher_pos_reps.detach()
+        del teacher_qry_reps, teacher_pos_reps
+
+        student_qry_reps = student_model.encode_input(student_qry_input)[0]
+        student_pos_reps = student_model.encode_input(student_pos_input)[0]
+
         if self.world_size > 1:
             all_student_qry_reps = self._dist_gather_tensor(student_qry_reps)
             all_student_pos_reps = self._dist_gather_tensor(student_pos_reps)
-            all_teacher_qry_reps = self._dist_gather_tensor(teacher_qry_reps)
-            all_teacher_pos_reps = self._dist_gather_tensor(teacher_pos_reps)
         else:
             all_student_qry_reps = student_qry_reps
             all_student_pos_reps = student_pos_reps
-            all_teacher_qry_reps = teacher_qry_reps
-            all_teacher_pos_reps = teacher_pos_reps
 
         scores = student_model.compute_similarity(all_student_qry_reps, all_student_pos_reps)
         scores = scores.view(all_student_qry_reps.size(0), -1) / self.distiller.temperature
@@ -298,49 +335,32 @@ class GVENDILoss(nn.Module):
         student_losses = F.cross_entropy(scores, target, reduction="none")
         contrastive_loss = student_losses.mean()
 
-            
-        teacher_scores = teacher_model.compute_similarity(all_teacher_qry_reps, all_teacher_pos_reps)
-        teacher_scores = teacher_scores.view(all_teacher_qry_reps.size(0), -1) / self.distiller.temperature
-        teacher_losses = F.cross_entropy(teacher_scores, target, reduction="none")
-
         grad_loss = torch.zeros_like(contrastive_loss)
 
         if self.args.use_distill_grad_loss:
-            teacher_grads = self._extract_grads(
-                teacher_losses,
-                self.teacher_grad_params,
-                create_graph=False
-            ).detach()
+            local_b = student_qry_reps.size(0)
+            start = self.process_rank * local_b
+            end = start + local_b
+            local_student_losses = student_losses[start:end]
 
             student_grads = self._extract_grads(
-                student_losses,
+                local_student_losses,
                 self.student_grad_params,
                 create_graph=True
             )
 
             # Project the gradients
-            projected_teacher_grads = self._tea_rademacher_proj(teacher_grads)
             projected_student_grads = self._stu_rademacher_proj(student_grads)
-
-            projected_teacher_grads = F.normalize(
-                projected_teacher_grads.detach().float(),
-                p=2, dim=-1,eps=1e-8
-            )
-
-            projected_student_grads = F.normalize(
+            local_Gs = F.normalize(
                 projected_student_grads.float(), p=2, dim=-1, eps=1e-8
             )
 
-            Gt = F.normalize(projected_teacher_grads.detach(),
-                dim=-1, eps=1e-8
-            )
-
-            Gs = F.normalize(projected_student_grads,
-                dim=-1, eps=1e-8
-            )
+            if self.world_size > 1:
+                Gs = self._dist_gather_tensor(local_Gs)
+            else:
+                Gs = local_Gs
 
             # Gradient Gram matrices
-            Kt = Gt @ Gt.T
             Ks = Gs @ Gs.T
 
             B = Ks.size(0)
