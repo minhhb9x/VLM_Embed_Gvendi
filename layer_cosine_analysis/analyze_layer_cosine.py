@@ -882,11 +882,11 @@ def main() -> None:
 
     use_autocast = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
 
-    captured_pre_norm: Dict[str, Optional[torch.Tensor]] = {"tensor": None}
+    captured_pre_norm: Dict[str, object] = {"tensor": None, "active": False}
     hook_handle = None
     if "pre_norm" in active_modes and final_norm is not None:
         def _capture_pre_norm_hook(_module, hook_args):
-            if hook_args and torch.is_tensor(hook_args[0]):
+            if captured_pre_norm["active"] and hook_args and torch.is_tensor(hook_args[0]):
                 captured_pre_norm["tensor"] = hook_args[0].detach()
 
         hook_handle = final_norm.register_forward_pre_hook(_capture_pre_norm_hook)
@@ -907,9 +907,14 @@ def main() -> None:
                 for batch_idx, batch in enumerate(tqdm(loader, desc=f"Eval [{subset}] ({target_count} samples)")):
                     model_inputs_dev = to_device(batch, device)
                     captured_pre_norm["tensor"] = None
-
-                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
-                        output = model.encode_input(model_inputs_dev)
+                    captured_pre_norm["active"] = True
+                    try:
+                        with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
+                            output = model.encode_input(model_inputs_dev)
+                    finally:
+                        captured_pre_norm["active"] = False
+                    pre_last = captured_pre_norm["tensor"]
+                    captured_pre_norm["tensor"] = None
 
                     if not isinstance(output, tuple) or len(output) != 4:
                         raise RuntimeError(
@@ -940,7 +945,6 @@ def main() -> None:
                             ]
 
                     if "pre_norm" in active_modes:
-                        pre_last = captured_pre_norm["tensor"]
                         hs_tuple = getattr(output_hidden_states, "hidden_states", output_hidden_states)
                         if pre_last is None or pre_last.shape != hs_tuple[-1].shape:
                             raise RuntimeError(
@@ -1017,6 +1021,7 @@ def main() -> None:
                         output_hidden_states,
                         extracted_by_mode,
                         raw_extracted,
+                        pre_last,
                         model_inputs_dev,
                     )
                     if device.type == "cuda":
