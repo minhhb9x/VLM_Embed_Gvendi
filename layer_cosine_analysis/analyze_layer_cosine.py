@@ -106,7 +106,19 @@ METRIC_KEYS = (
     "eos_to_eos_next",
 )
 
+CROSS_SAMPLE_METRIC_KEYS = (
+    "img_to_img_diff",
+    "txt_to_txt_diff",
+    "eos_to_eos_diff",
+    "img_to_txt_diff",
+    "img_to_eos_diff",
+    "txt_to_eos_diff",
+)
+
+ALL_METRIC_KEYS = METRIC_KEYS + CROSS_SAMPLE_METRIC_KEYS
+
 VALID_NORM_MODES = ("raw", "post_norm", "pre_norm")
+VALID_CROSS_SAMPLE_SCOPES = ("batch", "dataset")
 
 
 def str2bool(value: str | bool) -> bool:
@@ -222,11 +234,162 @@ class RunningTensorStats:
         return var.sqrt().tolist()
 
 
+def _merge_chan_stats(
+    n_acc: int,
+    mean_acc: Optional[torch.Tensor],
+    m2_acc: Optional[torch.Tensor],
+    vals: torch.Tensor,
+) -> Tuple[int, torch.Tensor, torch.Tensor]:
+    """Merge a [L, K] block of values into running (count, mean, m2) via Chan's formula."""
+    n_b = int(vals.size(1))
+    mean_b = vals.mean(dim=1)
+    m2_b = ((vals - mean_b.unsqueeze(1)) ** 2).sum(dim=1)
+    if n_acc == 0 or mean_acc is None or m2_acc is None:
+        return n_b, mean_b, m2_b
+    new_n = n_acc + n_b
+    delta = mean_b - mean_acc
+    new_mean = mean_acc + delta * (n_b / new_n)
+    new_m2 = m2_acc + m2_b + delta.pow(2) * (n_acc * n_b / new_n)
+    return new_n, new_mean, new_m2
+
+
+def _pairwise_offdiag_stats(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    ids_a: torch.Tensor,
+    ids_b: torch.Tensor,
+    keys_a: List[Tuple[str, int]],
+    keys_b: List[Tuple[str, int]],
+    scope: str,
+) -> Dict:
+    """Compute mean/std over cross-sample pairs (ids_a[r] != ids_b[c]) per layer.
+
+    When ``scope == 'batch'``, only pairs sharing the same batch key are included.
+    When ``scope == 'dataset'``, all pairs across the group are included in chunks.
+    """
+    Na = A.size(0)
+    Nb = B.size(0)
+    if Na == 0 or Nb == 0:
+        return {"count": 0, "mean": None, "std": None}
+
+    if scope == "batch":
+        rows_by_key: Dict[Tuple[str, int], List[int]] = {}
+        for idx, k in enumerate(keys_a):
+            rows_by_key.setdefault(k, []).append(idx)
+        cols_by_key: Dict[Tuple[str, int], List[int]] = {}
+        for idx, k in enumerate(keys_b):
+            cols_by_key.setdefault(k, []).append(idx)
+
+        n_acc = 0
+        mean_acc: Optional[torch.Tensor] = None
+        m2_acc: Optional[torch.Tensor] = None
+        for k, r_list in rows_by_key.items():
+            c_list = cols_by_key.get(k)
+            if not c_list:
+                continue
+            r_idx = torch.tensor(r_list, dtype=torch.long)
+            c_idx = torch.tensor(c_list, dtype=torch.long)
+            mask = ids_a[r_idx].unsqueeze(1) != ids_b[c_idx].unsqueeze(0)
+            if not bool(mask.any()):
+                continue
+            sim = torch.einsum("ild,jld->lij", A[r_idx], B[c_idx])  # [L, br, bc]
+            vals = sim[:, mask]  # [L, num_pairs]
+            n_acc, mean_acc, m2_acc = _merge_chan_stats(n_acc, mean_acc, m2_acc, vals)
+
+        if n_acc == 0 or mean_acc is None or m2_acc is None:
+            return {"count": 0, "mean": None, "std": None}
+        std_acc = (m2_acc / n_acc).clamp_min(0.0).sqrt()
+        return {"count": int(n_acc), "mean": mean_acc.tolist(), "std": std_acc.tolist()}
+
+    # scope == "dataset": chunked per-layer pass so large N stays low-memory.
+    num_layers = A.size(1)
+    chunk_size = 512
+    means: List[float] = []
+    stds: List[float] = []
+    total_count = 0
+    for l in range(num_layers):
+        n_l = 0
+        mean_l = 0.0
+        m2_l = 0.0
+        B_l_T = B[:, l, :].T  # [D, Nb]
+        for r0 in range(0, Na, chunk_size):
+            r1 = min(r0 + chunk_size, Na)
+            mask = ids_a[r0:r1].unsqueeze(1) != ids_b.unsqueeze(0)
+            if not bool(mask.any()):
+                continue
+            sim = A[r0:r1, l, :] @ B_l_T  # [chunk, Nb]
+            vals = sim[mask]
+            n_b = int(vals.numel())
+            mean_b = float(vals.mean().item())
+            m2_b = float(((vals - mean_b) ** 2).sum().item())
+            if n_l == 0:
+                n_l, mean_l, m2_l = n_b, mean_b, m2_b
+            else:
+                new_n = n_l + n_b
+                delta = mean_b - mean_l
+                mean_l = mean_l + delta * (n_b / new_n)
+                m2_l = m2_l + m2_b + (delta ** 2) * (n_l * n_b / new_n)
+                n_l = new_n
+        if n_l == 0:
+            return {"count": 0, "mean": None, "std": None}
+        total_count = n_l
+        means.append(mean_l)
+        stds.append(float(max(m2_l / n_l, 0.0) ** 0.5))
+
+    return {"count": int(total_count), "mean": means, "std": stds}
+
+
+def compute_cross_sample_metrics(
+    samples: List[Tuple[Tuple[str, int], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]],
+    centered: bool,
+    scope: str,
+    eps: float = 1e-8,
+) -> Dict[str, Dict]:
+    """Compute cross-sample (i != j) pairwise cosines for mean image, mean text, and EOS."""
+    out: Dict[str, Dict] = {
+        k: {"count": 0, "mean": None, "std": None} for k in CROSS_SAMPLE_METRIC_KEYS
+    }
+    if len(samples) < 2:
+        return out
+
+    def _prepare(slot: int) -> Tuple[Optional[torch.Tensor], torch.Tensor, List[Tuple[str, int]]]:
+        valid = [(idx, s[0], s[slot]) for idx, s in enumerate(samples) if s[slot] is not None]
+        if len(valid) < 2:
+            return None, torch.empty(0, dtype=torch.long), []
+        X = torch.stack([t for _, _, t in valid], dim=0).double()  # [M, L, D]
+        if centered:
+            X = X - X.mean(dim=0, keepdim=True)
+        Xn = F.normalize(X, p=2, dim=-1, eps=eps)
+        ids = torch.tensor([idx for idx, _, _ in valid], dtype=torch.long)
+        keys = [bk for _, bk, _ in valid]
+        return Xn, ids, keys
+
+    Vn, v_ids, v_keys = _prepare(1)
+    Tn, t_ids, t_keys = _prepare(2)
+    En, e_ids, e_keys = _prepare(3)
+
+    if Vn is not None:
+        out["img_to_img_diff"] = _pairwise_offdiag_stats(Vn, Vn, v_ids, v_ids, v_keys, v_keys, scope)
+    if Tn is not None:
+        out["txt_to_txt_diff"] = _pairwise_offdiag_stats(Tn, Tn, t_ids, t_ids, t_keys, t_keys, scope)
+    if En is not None:
+        out["eos_to_eos_diff"] = _pairwise_offdiag_stats(En, En, e_ids, e_ids, e_keys, e_keys, scope)
+    if Vn is not None and Tn is not None:
+        out["img_to_txt_diff"] = _pairwise_offdiag_stats(Vn, Tn, v_ids, t_ids, v_keys, t_keys, scope)
+    if Vn is not None and En is not None:
+        out["img_to_eos_diff"] = _pairwise_offdiag_stats(Vn, En, v_ids, e_ids, v_keys, e_keys, scope)
+    if Tn is not None and En is not None:
+        out["txt_to_eos_diff"] = _pairwise_offdiag_stats(Tn, En, t_ids, e_ids, t_keys, e_keys, scope)
+
+    return out
+
+
 def compute_centered_summary(
-    samples: List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]],
+    samples: List[Tuple[Tuple[str, int], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]],
     total_seen: int,
     skipped_missing_modality: int,
     save_cross_layer_matrix: bool = True,
+    cross_sample_scope: str = "batch",
     eps: float = 1e-8,
 ) -> Dict:
     """Compute dataset-centered cosine stats across all collected samples.
@@ -238,7 +401,7 @@ def compute_centered_summary(
     removing shared outlier / common-mode directions before measuring cosine.
     """
     metrics: Dict[str, Dict] = {
-        k: {"count": 0, "mean": None, "std": None} for k in METRIC_KEYS
+        k: {"count": 0, "mean": None, "std": None} for k in ALL_METRIC_KEYS
     }
     img_mat_mean = None
     txt_mat_mean = None
@@ -252,7 +415,7 @@ def compute_centered_summary(
         }
 
     # 1. Image <-> EOS
-    img_pairs = [(v, e) for v, _, e in samples if v is not None]
+    img_pairs = [(v, e) for _, v, _, e in samples if v is not None]
     if len(img_pairs) >= 2:
         V = torch.stack([v for v, _ in img_pairs], dim=0).double()  # [N, L, D]
         E = torch.stack([e for _, e in img_pairs], dim=0).double()  # [N, L, D]
@@ -266,7 +429,7 @@ def compute_centered_summary(
             img_mat_mean = mats.mean(dim=0).tolist()
 
     # 2. Text <-> EOS
-    txt_pairs = [(t, e) for _, t, e in samples if t is not None]
+    txt_pairs = [(t, e) for _, _, t, e in samples if t is not None]
     if len(txt_pairs) >= 2:
         T = torch.stack([t for t, _ in txt_pairs], dim=0).double()
         E = torch.stack([e for _, e in txt_pairs], dim=0).double()
@@ -280,7 +443,7 @@ def compute_centered_summary(
             txt_mat_mean = mats.mean(dim=0).tolist()
 
     # 3. Image <-> Text (same layer)
-    both_pairs = [(v, t) for v, t, _ in samples if v is not None and t is not None]
+    both_pairs = [(v, t) for _, v, t, _ in samples if v is not None and t is not None]
     if len(both_pairs) >= 2:
         V = torch.stack([v for v, _ in both_pairs], dim=0).double()
         T = torch.stack([t for _, t in both_pairs], dim=0).double()
@@ -290,10 +453,17 @@ def compute_centered_summary(
 
     # 4. EOS[l] <-> EOS[l+1]
     if len(samples) >= 2:
-        E_all = torch.stack([e for _, _, e in samples], dim=0).double()
+        E_all = torch.stack([e for _, _, _, e in samples], dim=0).double()
         if E_all.size(1) > 1:
             En_all = F.normalize(E_all - E_all.mean(dim=0, keepdim=True), p=2, dim=-1, eps=eps)
             metrics["eos_to_eos_next"] = _pack_stats((En_all[:, :-1] * En_all[:, 1:]).sum(dim=-1))
+
+    # 5. Cross-sample (i != j) pairwise cosines on dataset-centered vectors
+    metrics.update(
+        compute_cross_sample_metrics(
+            samples, centered=True, scope=cross_sample_scope, eps=eps
+        )
+    )
 
     result = {
         "counts": {
@@ -317,24 +487,33 @@ def compute_centered_summary(
 
 
 class GroupAccumulator:
-    """Tracks uncentered stats and optional dataset-centered pooled vectors."""
+    """Tracks uncentered stats, cross-sample pairwise cosines, and optional centered stats."""
 
     def __init__(
         self,
         save_cross_layer_matrix: bool = True,
         compute_centered: bool = True,
+        cross_sample_scope: str = "batch",
     ) -> None:
         self.save_cross_layer_matrix = save_cross_layer_matrix
         self.compute_centered = compute_centered
+        self.cross_sample_scope = cross_sample_scope
         self.total_seen = 0
         self.skipped_missing_modality = 0
         self.stats: Dict[str, RunningTensorStats] = {k: RunningTensorStats() for k in METRIC_KEYS}
         if save_cross_layer_matrix:
             self.stats["img_to_eos_matrix"] = RunningTensorStats()
             self.stats["txt_to_eos_matrix"] = RunningTensorStats()
-        self.centered_samples: List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]] = []
+        self.pooled_samples: List[
+            Tuple[Tuple[str, int], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]
+        ] = []
 
-    def add_sample(self, sample_cos: Dict[str, Optional[torch.Tensor]], require_both: bool) -> bool:
+    def add_sample(
+        self,
+        sample_cos: Dict[str, Optional[torch.Tensor]],
+        require_both: bool,
+        batch_key: Tuple[str, int] = ("", 0),
+    ) -> bool:
         self.total_seen += 1
         has_img = sample_cos["num_image_tokens"] > 0
         has_txt = sample_cos["num_text_tokens"] > 0
@@ -352,20 +531,33 @@ class GroupAccumulator:
             if sample_cos["txt_to_eos_matrix"] is not None:
                 self.stats["txt_to_eos_matrix"].update(sample_cos["txt_to_eos_matrix"])
 
-        if self.compute_centered:
-            img_m = sample_cos["img_mean"]
-            txt_m = sample_cos["txt_mean"]
-            eos_v = sample_cos["eos"]
-            self.centered_samples.append(
-                (
-                    img_m.detach().cpu() if img_m is not None and img_m.device.type != "cpu" else img_m,
-                    txt_m.detach().cpu() if txt_m is not None and txt_m.device.type != "cpu" else txt_m,
-                    eos_v.detach().cpu() if eos_v.device.type != "cpu" else eos_v,
-                )
+        img_m = sample_cos["img_mean"]
+        txt_m = sample_cos["txt_mean"]
+        eos_v = sample_cos["eos"]
+        self.pooled_samples.append(
+            (
+                batch_key,
+                img_m.detach().cpu() if img_m is not None and img_m.device.type != "cpu" else img_m,
+                txt_m.detach().cpu() if txt_m is not None and txt_m.device.type != "cpu" else txt_m,
+                eos_v.detach().cpu() if eos_v.device.type != "cpu" else eos_v,
             )
+        )
         return True
 
     def to_uncentered_dict(self) -> Dict:
+        metrics: Dict[str, Dict] = {
+            key: {
+                "count": self.stats[key].count,
+                "mean": self.stats[key].mean_list(),
+                "std": self.stats[key].std_list(),
+            }
+            for key in METRIC_KEYS
+        }
+        metrics.update(
+            compute_cross_sample_metrics(
+                self.pooled_samples, centered=False, scope=self.cross_sample_scope
+            )
+        )
         result = {
             "counts": {
                 "total_seen": self.total_seen,
@@ -374,14 +566,7 @@ class GroupAccumulator:
                 "txt_samples": self.stats["txt_to_eos_same"].count,
                 "both_modalities_samples": self.stats["img_to_txt_same"].count,
             },
-            "metrics": {
-                key: {
-                    "count": self.stats[key].count,
-                    "mean": self.stats[key].mean_list(),
-                    "std": self.stats[key].std_list(),
-                }
-                for key in METRIC_KEYS
-            },
+            "metrics": metrics,
         }
         if self.save_cross_layer_matrix:
             result["cross_layer_matrices"] = {
@@ -395,10 +580,11 @@ class GroupAccumulator:
         out = {"uncentered": self.to_uncentered_dict()}
         if self.compute_centered:
             out["centered"] = compute_centered_summary(
-                self.centered_samples,
+                self.pooled_samples,
                 total_seen=self.total_seen,
                 skipped_missing_modality=self.skipped_missing_modality,
                 save_cross_layer_matrix=self.save_cross_layer_matrix,
+                cross_sample_scope=self.cross_sample_scope,
             )
         return out
 
@@ -470,7 +656,13 @@ def resolve_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
 
 
 def resolve_padding_side(model: MMEBModel, processor) -> Optional[str]:
-    cfg_side = getattr(getattr(model.encoder, "config", None), "tokenizer_padding_side", None)
+    base = model.encoder
+    while hasattr(base, "get_base_model"):
+        nxt = base.get_base_model()
+        if nxt is base:
+            break
+        base = nxt
+    cfg_side = getattr(getattr(base, "config", None), "tokenizer_padding_side", None)
     if cfg_side in ("left", "right"):
         return cfg_side
     tok = getattr(processor, "tokenizer", processor)
@@ -478,6 +670,44 @@ def resolve_padding_side(model: MMEBModel, processor) -> Optional[str]:
     if tok_side in ("left", "right"):
         return tok_side
     return None
+
+
+def resolve_batch_padding_side(
+    model: MMEBModel,
+    processor,
+    model_inputs: Mapping,
+    backbone: str,
+) -> Optional[str]:
+    """Resolve the actual padding side of output_hidden_states for a specific batch.
+
+    For FastVLM (llava_qwen2):
+      - Text-only batches (images absent): llava_arch.py exits early without re-padding,
+        preserving FastVLMProcessor's right-padded pad_sequence layout.
+      - Multimodal batches (images present): llava_arch.py re-pads to 'left' iff
+        config.tokenizer_padding_side == 'left', else 'right'.
+    """
+    if backbone in (LLAVA_QWEN2, LLAVA_QWEN2_OLD):
+        if model_inputs.get("images") is None:
+            return "right"
+        base = model.encoder
+        while hasattr(base, "get_base_model"):
+            nxt = base.get_base_model()
+            if nxt is base:
+                break
+            base = nxt
+        cfg = getattr(base, "config", None)
+        return "left" if getattr(cfg, "tokenizer_padding_side", "right") == "left" else "right"
+    return resolve_padding_side(model, processor)
+
+
+def sanitize_fastvlm_image_features(image_features, backbone: str):
+    """Strip None placeholders from FastVLM image_features on text-only/mixed batches."""
+    if backbone not in (LLAVA_QWEN2, LLAVA_QWEN2_OLD) or image_features is None:
+        return image_features
+    if isinstance(image_features, (list, tuple)):
+        non_null = [f for f in image_features if f is not None]
+        return non_null if non_null else None
+    return image_features
 
 
 def safe_load_processor(model_args: ModelArguments, data_args: DataArguments):
@@ -649,6 +879,31 @@ def print_summary_table(title: str, num_layers: int, stats_dict: Dict) -> None:
         )
 
 
+def print_cross_sample_table(title: str, num_layers: int, stats_dict: Dict) -> None:
+    m = stats_dict["metrics"]
+    img_img = m["img_to_img_diff"]["mean"]
+    txt_txt = m["txt_to_txt_diff"]["mean"]
+    eos_eos = m["eos_to_eos_diff"]["mean"]
+    img_txt = m["img_to_txt_diff"]["mean"]
+    img_eos = m["img_to_eos_diff"]["mean"]
+    txt_eos = m["txt_to_eos_diff"]["mean"]
+
+    print(f"\n{title} (cross-sample i != j):")
+    header = (
+        f"{'Layer':>5} | {'cos(img_i,img_j)':>16} | {'cos(txt_i,txt_j)':>16} | "
+        f"{'cos(eos_i,eos_j)':>16} | {'cos(img_i,txt_j)':>16} | "
+        f"{'cos(img_i,eos_j)':>16} | {'cos(txt_i,eos_j)':>16}"
+    )
+    print(header)
+    print("-" * len(header))
+    for l in range(num_layers):
+        print(
+            f"{l:5d} | {format_val(img_img, l):>16} | {format_val(txt_txt, l):>16} | "
+            f"{format_val(eos_eos, l):>16} | {format_val(img_txt, l):>16} | "
+            f"{format_val(img_eos, l):>16} | {format_val(txt_eos, l):>16}"
+        )
+
+
 def save_csv(csv_path: Path, summary: Dict) -> None:
     num_layers = summary["num_layers"]
     fieldnames = [
@@ -657,19 +912,10 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
         "centering",
         "layer_idx",
         "next_eos_layer_idx",
-        "img_to_eos_same_mean",
-        "img_to_eos_same_std",
-        "txt_to_eos_same_mean",
-        "txt_to_eos_same_std",
-        "img_to_eos_next_mean",
-        "img_to_eos_next_std",
-        "txt_to_eos_next_mean",
-        "txt_to_eos_next_std",
-        "img_to_txt_same_mean",
-        "img_to_txt_same_std",
-        "eos_to_eos_next_mean",
-        "eos_to_eos_next_std",
     ]
+    for metric_name in ALL_METRIC_KEYS:
+        fieldnames.append(f"{metric_name}_mean")
+        fieldnames.append(f"{metric_name}_std")
 
     groups = [("ALL", summary["overall"])] + list(summary["per_subset"].items())
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
@@ -687,27 +933,17 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
                         return f"{values[idx]:.6f}"
 
                     for l in range(num_layers):
-                        writer.writerow(
-                            {
-                                "subset": subset_name,
-                                "norm_mode": norm_mode,
-                                "centering": centering_name,
-                                "layer_idx": l,
-                                "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
-                                "img_to_eos_same_mean": _get("img_to_eos_same", "mean", l),
-                                "img_to_eos_same_std": _get("img_to_eos_same", "std", l),
-                                "txt_to_eos_same_mean": _get("txt_to_eos_same", "mean", l),
-                                "txt_to_eos_same_std": _get("txt_to_eos_same", "std", l),
-                                "img_to_eos_next_mean": _get("img_to_eos_next", "mean", l),
-                                "img_to_eos_next_std": _get("img_to_eos_next", "std", l),
-                                "txt_to_eos_next_mean": _get("txt_to_eos_next", "mean", l),
-                                "txt_to_eos_next_std": _get("txt_to_eos_next", "std", l),
-                                "img_to_txt_same_mean": _get("img_to_txt_same", "mean", l),
-                                "img_to_txt_same_std": _get("img_to_txt_same", "std", l),
-                                "eos_to_eos_next_mean": _get("eos_to_eos_next", "mean", l),
-                                "eos_to_eos_next_std": _get("eos_to_eos_next", "std", l),
-                            }
-                        )
+                        row = {
+                            "subset": subset_name,
+                            "norm_mode": norm_mode,
+                            "centering": centering_name,
+                            "layer_idx": l,
+                            "next_eos_layer_idx": l + 1 if l + 1 < num_layers else "",
+                        }
+                        for metric_name in ALL_METRIC_KEYS:
+                            row[f"{metric_name}_mean"] = _get(metric_name, "mean", l)
+                            row[f"{metric_name}_std"] = _get(metric_name, "std", l)
+                        writer.writerow(row)
 
 
 def parse_args():
@@ -764,6 +1000,12 @@ def parse_args():
         default=True,
         help="Also compute dataset-centered cosines (subtract per-layer across-sample mean to remove outliers)",
     )
+    parser.add_argument(
+        "--cross_sample_scope",
+        default="batch",
+        choices=list(VALID_CROSS_SAMPLE_SCOPES),
+        help="Scope for cross-sample (i != j) pairwise cosines: 'batch' (in-batch pairs) or 'dataset' (all pairs)",
+    )
 
     # Inference & output options
     parser.add_argument("--batch_size", type=int, default=8)
@@ -802,7 +1044,13 @@ def main() -> None:
     args = parse_args()
     if args.batch_size < 1:
         raise ValueError("--batch_size must be >= 1")
-    if args.image_resolution and args.image_resolution.lower() == "none":
+    if args.cross_sample_scope == "batch" and args.batch_size < 2:
+        print(
+            "[Warning] --cross_sample_scope=batch requires --batch_size >= 2; "
+            "falling back to --cross_sample_scope=dataset."
+        )
+        args.cross_sample_scope = "dataset"
+    if not args.image_resolution or args.image_resolution.lower() == "none":
         args.image_resolution = None
 
     # Deduplicate norm_modes preserving order.
@@ -864,15 +1112,16 @@ def main() -> None:
         raise RuntimeError("No active norm_modes available to evaluate.")
 
     print(
-        f"Resolved padding_side={padding_side} | final_norm={final_norm_path} | "
+        f"Resolved default padding_side={padding_side} | final_norm={final_norm_path} | "
         f"norm_modes={active_modes} | compute_centered={args.compute_centered} | "
-        f"eval subsets={args.subsets}"
+        f"cross_sample_scope={args.cross_sample_scope} | eval subsets={args.subsets}"
     )
 
     overall_accs: Dict[str, GroupAccumulator] = {
         mode: GroupAccumulator(
             save_cross_layer_matrix=args.save_cross_layer_matrix,
             compute_centered=args.compute_centered,
+            cross_sample_scope=args.cross_sample_scope,
         )
         for mode in active_modes
     }
@@ -899,6 +1148,7 @@ def main() -> None:
                     mode: GroupAccumulator(
                         save_cross_layer_matrix=args.save_cross_layer_matrix,
                         compute_centered=args.compute_centered,
+                        cross_sample_scope=args.cross_sample_scope,
                     )
                     for mode in active_modes
                 }
@@ -922,6 +1172,10 @@ def main() -> None:
                             "expected (pooled_output, image_features, attention_matrix, output_hidden_states)."
                         )
                     _, image_features, attention_matrix, output_hidden_states = output
+                    image_features = sanitize_fastvlm_image_features(image_features, backbone)
+                    batch_padding_side = resolve_batch_padding_side(
+                        model, processor, model_inputs_dev, backbone
+                    )
 
                     # Extract raw hidden states once; reuse for raw and post_norm.
                     extracted_by_mode: Dict[str, List[Dict[str, torch.Tensor]]] = {}
@@ -934,7 +1188,7 @@ def main() -> None:
                             attention_matrix,
                             output_hidden_states,
                             backbone,
-                            padding_side=padding_side,
+                            padding_side=batch_padding_side,
                         )
                         if "raw" in active_modes:
                             extracted_by_mode["raw"] = raw_extracted
@@ -959,7 +1213,7 @@ def main() -> None:
                             attention_matrix,
                             pre_hs,
                             backbone,
-                            padding_side=padding_side,
+                            padding_side=batch_padding_side,
                         )
 
                     for mode in active_modes:
@@ -973,11 +1227,16 @@ def main() -> None:
                                     f"Inconsistent layer count: expected {num_layers}, got {sample_cos['num_layers']}"
                                 )
 
+                            batch_key = (subset, batch_idx)
                             kept = sub_mode_accs[mode].add_sample(
-                                sample_cos, require_both=args.require_both_modalities
+                                sample_cos,
+                                require_both=args.require_both_modalities,
+                                batch_key=batch_key,
                             )
                             overall_accs[mode].add_sample(
-                                sample_cos, require_both=args.require_both_modalities
+                                sample_cos,
+                                require_both=args.require_both_modalities,
+                                batch_key=batch_key,
                             )
 
                             if kept and args.save_per_sample:
@@ -1044,6 +1303,7 @@ def main() -> None:
             "final_norm_module": final_norm_path,
             "norm_modes": active_modes,
             "compute_centered": args.compute_centered,
+            "cross_sample_scope": args.cross_sample_scope,
             "dataset_name": args.dataset_name,
             "subsets": args.subsets,
             "dataset_split": args.dataset_split,
@@ -1086,9 +1346,19 @@ def main() -> None:
             num_layers,
             summary["overall"][mode]["uncentered"],
         )
+        print_cross_sample_table(
+            f"OVERALL [{mode} | uncentered | scope={args.cross_sample_scope}]",
+            num_layers,
+            summary["overall"][mode]["uncentered"],
+        )
         if args.compute_centered:
             print_summary_table(
                 f"OVERALL [{mode} | centered]",
+                num_layers,
+                summary["overall"][mode]["centered"],
+            )
+            print_cross_sample_table(
+                f"OVERALL [{mode} | centered | scope={args.cross_sample_scope}]",
                 num_layers,
                 summary["overall"][mode]["centered"],
             )

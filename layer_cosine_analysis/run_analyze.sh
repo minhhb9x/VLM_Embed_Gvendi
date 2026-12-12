@@ -15,6 +15,7 @@ LORA_ALPHA=64
 # MODEL_BACKBONE="llava_qwen2"
 # LORA="True"
 # LORA_R=64
+# LORA_ALPHA=64
 
 # ====== Eval subsets config ======
 DATASET_NAME="TIGER-Lab/MMEB-eval"
@@ -22,24 +23,25 @@ DATASET_SPLIT="test"
 IMAGE_DIR="eval_images/"
 SUBSETS=(
   "ImageNet-1K"
-  "N24News"
-  "HatefulMemes"
-  "VOC2007"
-  "SUN397"
-  "Place365"
-  "ImageNet-A"
-  "ImageNet-R"
-  "ObjectNet"
-  "Country211"
+  # "N24News"
+  # "HatefulMemes"
+  # "VOC2007"
+  # "SUN397"
+  # "Place365"
+  # "ImageNet-A"
+  # "ImageNet-R"
+  # "ObjectNet"
+  # "Country211"
 )
 SIDE="qry"                  # qry (image+text) | tgt
 BATCH_SIZE=8
 MAX_BATCHES=0               # 0 = chạy hết từng subset; >0 = giới hạn số batch mỗi subset
-IMAGE_RESOLUTION="low"
+IMAGE_RESOLUTION=""
 
 # ====== Analysis modes (chạy trong 1 lần forward duy nhất) ======
 NORM_MODES=("raw" "post_norm" "pre_norm")
 COMPUTE_CENTERED="True"     # Tính thêm dataset-centered cosine (khử outlier/common-mode)
+CROSS_SAMPLE_SCOPE="dataset"  # batch (cặp i != j trong cùng batch) | dataset (toàn bộ cặp i != j)
 OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_eval_cls"
 
 # ====== Run ======
@@ -64,6 +66,7 @@ python layer_cosine_analysis/analyze_layer_cosine.py \
   --side "${SIDE}" \
   --norm_modes "${NORM_MODES[@]}" \
   --compute_centered "${COMPUTE_CENTERED}" \
+  --cross_sample_scope "${CROSS_SAMPLE_SCOPE}" \
   --batch_size "${BATCH_SIZE}" \
   --max_batches "${MAX_BATCHES}" \
   --require_both_modalities "True" \
