@@ -24,6 +24,7 @@ import csv
 import json
 import os
 import random
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -115,6 +116,18 @@ class UniquePairDataset(Dataset):
         return text, self._get_image(raw_img_path)
 
 
+def parse_layer_indices(raw_values: Sequence[str]) -> List[int]:
+    """Parse one or more layer indices from CLI tokens (supports space or comma separation)."""
+    indices: List[int] = []
+    for raw in raw_values:
+        for part in re.split(r"[\s,]+", str(raw).strip()):
+            if part:
+                indices.append(int(part))
+    if not indices:
+        raise ValueError("--layer_idx must contain at least one integer")
+    return list(dict.fromkeys(indices))
+
+
 def _normalize_candidate_pairs(tgt_text, tgt_img_path) -> List[Tuple[str, str]]:
     """Pair candidate texts and image paths cleanly, matching EvalDataset.get_paired_data."""
     if isinstance(tgt_text, str) and isinstance(tgt_img_path, str):
@@ -180,17 +193,20 @@ def encode_unique_pairs(
     data_args: DataArguments,
     device: torch.device,
     dtype: torch.dtype,
-    layer_idx: int,
+    layer_indices: Sequence[int],
     final_norm: Optional[nn.Module],
     apply_final_norm: bool,
     batch_size: int,
     num_workers: int,
     mod_instruction: Optional[str],
     desc: str,
-) -> Dict[str, object]:
-    """Encode deduplicated (text, img_path) pairs once and return pooled modality tensors."""
+) -> Dict[int, Dict[str, object]]:
+    """Encode deduplicated (text, img_path) pairs once and return pooled tensors per layer."""
     if not pairs:
         raise ValueError(f"Empty pairs list for {desc}")
+    unique_layers = list(dict.fromkeys(layer_indices))
+    if not unique_layers:
+        return {}
 
     dataset = UniquePairDataset(
         pairs=pairs,
@@ -208,9 +224,9 @@ def encode_unique_pairs(
         pin_memory=False,
     )
 
-    eos_list: List[torch.Tensor] = []
-    img_list: List[Optional[torch.Tensor]] = []
-    txt_list: List[Optional[torch.Tensor]] = []
+    eos_by_layer: Dict[int, List[torch.Tensor]] = {l: [] for l in unique_layers}
+    img_by_layer: Dict[int, List[Optional[torch.Tensor]]] = {l: [] for l in unique_layers}
+    txt_by_layer: Dict[int, List[Optional[torch.Tensor]]] = {l: [] for l in unique_layers}
 
     backbone = model_args.model_backbone
     use_autocast = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
@@ -242,26 +258,33 @@ def encode_unique_pairs(
                 backbone,
                 padding_side=batch_padding_side,
             )
-            batch_eos_vecs: List[torch.Tensor] = []
-            for item in extracted:
-                eos_v, img_v, txt_v = _pool_item_at_layer(
-                    item,
-                    layer_idx=layer_idx,
-                    final_norm=final_norm,
-                    apply_final_norm=apply_final_norm,
-                )
-                eos_list.append(eos_v)
-                img_list.append(img_v)
-                txt_list.append(txt_v)
-                batch_eos_vecs.append(eos_v)
+
+            batch_last_layer_eos: Optional[List[torch.Tensor]] = None
+            num_layers = extracted[0]["last_token"].size(0) if extracted else 0
+            for l in unique_layers:
+                is_last_layer = (l == -1) or (num_layers > 0 and l == num_layers - 1)
+                cur_batch_eos: List[torch.Tensor] = []
+                for item in extracted:
+                    eos_v, img_v, txt_v = _pool_item_at_layer(
+                        item,
+                        layer_idx=l,
+                        final_norm=final_norm,
+                        apply_final_norm=apply_final_norm,
+                    )
+                    eos_by_layer[l].append(eos_v)
+                    img_by_layer[l].append(img_v)
+                    txt_by_layer[l].append(txt_v)
+                    if is_last_layer and batch_last_layer_eos is None:
+                        cur_batch_eos.append(eos_v)
+                if is_last_layer and batch_last_layer_eos is None and cur_batch_eos:
+                    batch_last_layer_eos = cur_batch_eos
 
             if (
                 not warned_eos_mismatch
-                and extracted
+                and batch_last_layer_eos is not None
                 and torch.is_tensor(pooled_output)
-                and (layer_idx == -1 or layer_idx == extracted[0]["last_token"].size(0) - 1)
             ):
-                eos_b = F.normalize(torch.stack(batch_eos_vecs, dim=0).float(), p=2, dim=-1, eps=1e-8)
+                eos_b = F.normalize(torch.stack(batch_last_layer_eos, dim=0).float(), p=2, dim=-1, eps=1e-8)
                 pool_b = F.normalize(pooled_output.detach().float().cpu(), p=2, dim=-1, eps=1e-8)
                 if eos_b.shape == pool_b.shape:
                     min_cos = float((eos_b * pool_b).sum(dim=-1).min().item())
@@ -284,34 +307,40 @@ def encode_unique_pairs(
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-    n = len(eos_list)
-    if n != len(pairs):
-        raise RuntimeError(f"Encoded {n} items, expected {len(pairs)}")
+    packs: Dict[int, Dict[str, object]] = {}
+    for l in unique_layers:
+        eos_list = eos_by_layer[l]
+        img_list = img_by_layer[l]
+        txt_list = txt_by_layer[l]
+        n = len(eos_list)
+        if n != len(pairs):
+            raise RuntimeError(f"Encoded {n} items for layer {l}, expected {len(pairs)}")
 
-    hidden_dim = eos_list[0].numel()
-    eos_tensor = torch.stack(eos_list, dim=0)  # [N, D] float32
+        hidden_dim = eos_list[0].numel()
+        eos_tensor = torch.stack(eos_list, dim=0)  # [N, D] float32
 
-    has_img = torch.tensor([v is not None for v in img_list], dtype=torch.bool)
-    img_tensor = torch.zeros((n, hidden_dim), dtype=torch.float32)
-    for i, v in enumerate(img_list):
-        if v is not None:
-            img_tensor[i] = v
+        has_img = torch.tensor([v is not None for v in img_list], dtype=torch.bool)
+        img_tensor = torch.zeros((n, hidden_dim), dtype=torch.float32)
+        for i, v in enumerate(img_list):
+            if v is not None:
+                img_tensor[i] = v
 
-    has_txt = torch.tensor([v is not None for v in txt_list], dtype=torch.bool)
-    txt_tensor = torch.zeros((n, hidden_dim), dtype=torch.float32)
-    for i, v in enumerate(txt_list):
-        if v is not None:
-            txt_tensor[i] = v
+        has_txt = torch.tensor([v is not None for v in txt_list], dtype=torch.bool)
+        txt_tensor = torch.zeros((n, hidden_dim), dtype=torch.float32)
+        for i, v in enumerate(txt_list):
+            if v is not None:
+                txt_tensor[i] = v
 
-    return {
-        "keys": list(pairs),
-        "eos": eos_tensor,
-        "img": img_tensor,
-        "txt": txt_tensor,
-        "has_eos": torch.ones(n, dtype=torch.bool),
-        "has_img": has_img,
-        "has_txt": has_txt,
-    }
+        packs[l] = {
+            "keys": list(pairs),
+            "eos": eos_tensor,
+            "img": img_tensor,
+            "txt": txt_tensor,
+            "has_eos": torch.ones(n, dtype=torch.bool),
+            "has_img": has_img,
+            "has_txt": has_txt,
+        }
+    return packs
 
 
 def evaluate_cross_modality_retrieval(
@@ -482,9 +511,35 @@ def print_detail_table(subset: str, pair_dict: Dict[str, Optional[Dict]], num_to
             )
 
 
-def save_csv(csv_path: Path, summary: Dict) -> None:
+def print_layer_comparison_table(
+    title: str,
+    layer_indices: Sequence[int],
+    by_layer_overall: Dict[int, Dict[str, Optional[Dict]]],
+) -> None:
+    active_pairs = [
+        f"{q}-{t}"
+        for q, t in MODALITY_PAIRS
+        if any(by_layer_overall[l].get(f"{q}-{t}") is not None for l in layer_indices)
+    ]
+    if not active_pairs:
+        return
+    print(f"\n{title}")
+    header = f"{'Layer':>7} | " + " | ".join(f"{p:>9}" for p in active_pairs)
+    print(header)
+    print("-" * len(header))
+    for l in layer_indices:
+        vals = []
+        for p in active_pairs:
+            res = by_layer_overall[l].get(p)
+            vals.append(f"{'N/A':>9}" if res is None else f"{res['p_at_1']:9.4f}")
+        print(f"{l:>7d} | " + " | ".join(vals))
+
+
+def save_csv(csv_path: Path, by_layer_results: Dict[int, Dict]) -> None:
     fieldnames = [
         "subset",
+        "layer_idx",
+        "tgt_layer_idx",
         "qry_mod",
         "tgt_mod",
         "pair",
@@ -500,33 +555,17 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
 
-        # Macro average across subsets
-        for q_mod, t_mod in MODALITY_PAIRS:
-            pair_name = f"{q_mod}-{t_mod}"
-            res = summary["overall"].get(pair_name)
-            writer.writerow(
-                {
-                    "subset": "ALL_MACRO",
-                    "qry_mod": q_mod,
-                    "tgt_mod": t_mod,
-                    "pair": pair_name,
-                    "p_at_1": "" if res is None else f"{res['p_at_1']:.6f}",
-                    "r_at_5": "" if res is None else f"{res['r_at_5']:.6f}",
-                    "mrr": "" if res is None else f"{res['mrr']:.6f}",
-                    "mean_rank": "" if res is None else f"{res['mean_rank']:.4f}",
-                    "num_correct": "",
-                    "num_eval": "" if res is None else res["total_eval"],
-                    "num_total": "" if res is None else res["num_subsets"],
-                }
-            )
-
-        for subset_name, sub_data in summary["per_subset"].items():
+        for layer_idx, layer_data in by_layer_results.items():
+            tgt_l = layer_data["tgt_layer_idx"]
+            # Macro average across subsets
             for q_mod, t_mod in MODALITY_PAIRS:
                 pair_name = f"{q_mod}-{t_mod}"
-                res = sub_data["pairs"].get(pair_name)
+                res = layer_data["overall"].get(pair_name)
                 writer.writerow(
                     {
-                        "subset": subset_name,
+                        "subset": "ALL_MACRO",
+                        "layer_idx": layer_idx,
+                        "tgt_layer_idx": tgt_l,
                         "qry_mod": q_mod,
                         "tgt_mod": t_mod,
                         "pair": pair_name,
@@ -534,11 +573,33 @@ def save_csv(csv_path: Path, summary: Dict) -> None:
                         "r_at_5": "" if res is None else f"{res['r_at_5']:.6f}",
                         "mrr": "" if res is None else f"{res['mrr']:.6f}",
                         "mean_rank": "" if res is None else f"{res['mean_rank']:.4f}",
-                        "num_correct": "" if res is None else res["num_correct"],
-                        "num_eval": "" if res is None else res["num_eval"],
-                        "num_total": "" if res is None else res["num_total"],
+                        "num_correct": "",
+                        "num_eval": "" if res is None else res["total_eval"],
+                        "num_total": "" if res is None else res["num_subsets"],
                     }
                 )
+
+            for subset_name, sub_data in layer_data["per_subset"].items():
+                for q_mod, t_mod in MODALITY_PAIRS:
+                    pair_name = f"{q_mod}-{t_mod}"
+                    res = sub_data["pairs"].get(pair_name)
+                    writer.writerow(
+                        {
+                            "subset": subset_name,
+                            "layer_idx": layer_idx,
+                            "tgt_layer_idx": tgt_l,
+                            "qry_mod": q_mod,
+                            "tgt_mod": t_mod,
+                            "pair": pair_name,
+                            "p_at_1": "" if res is None else f"{res['p_at_1']:.6f}",
+                            "r_at_5": "" if res is None else f"{res['r_at_5']:.6f}",
+                            "mrr": "" if res is None else f"{res['mrr']:.6f}",
+                            "mean_rank": "" if res is None else f"{res['mean_rank']:.4f}",
+                            "num_correct": "" if res is None else res["num_correct"],
+                            "num_eval": "" if res is None else res["num_eval"],
+                            "num_total": "" if res is None else res["num_total"],
+                        }
+                    )
 
 
 def parse_args():
@@ -575,15 +636,22 @@ def parse_args():
     # Layer & subsampling options
     parser.add_argument(
         "--layer_idx",
-        type=int,
-        default=-1,
-        help="Layer index to pool from (-1 = last layer L-1, -2 = penultimate layer L-2, etc.)",
+        nargs="+",
+        type=str,
+        default=["-1"],
+        help="One or more layer indices to pool from in a single forward pass (e.g. -1 or -1 -2 -3)",
+    )
+    parser.add_argument(
+        "--tgt_layer_mode",
+        default="same",
+        choices=["same", "last"],
+        help="Target layer when evaluating query layer l: 'same' (tgt at layer l) or 'last' (tgt fixed at layer -1)",
     )
     parser.add_argument(
         "--apply_final_norm",
         type=str2bool,
         default=False,
-        help="Apply model final_norm per token when --layer_idx is not the last layer",
+        help="Apply model final_norm per token when layer_idx is not the last layer",
     )
     parser.add_argument(
         "--max_queries",
@@ -634,6 +702,16 @@ def main() -> None:
         raise ValueError("--batch_size must be >= 1")
     if not args.image_resolution or args.image_resolution.lower() == "none":
         args.image_resolution = None
+    layer_indices = parse_layer_indices(args.layer_idx)
+    if (
+        args.tgt_layer_mode == "last"
+        and any(l != -1 for l in layer_indices)
+        and not args.apply_final_norm
+    ):
+        print(
+            "[Note] --tgt_layer_mode=last with --apply_final_norm=False compares pre-norm query layers "
+            "against post-norm target layer -1; consider --apply_final_norm True for fair cross-layer cosine."
+        )
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -675,7 +753,7 @@ def main() -> None:
     if args.save_embeddings:
         embed_dir.mkdir(parents=True, exist_ok=True)
 
-    # Lazy-load model only if at least one subset needs encoding.
+    # Lazy-load model only if at least one subset/layer needs encoding.
     model = None
     processor = None
     collator = None
@@ -697,14 +775,35 @@ def main() -> None:
         model = model.to(device=device, dtype=dtype).eval()
         padding_side = resolve_padding_side(model, processor)
         final_norm_path, final_norm = find_final_norm(model)
-        if args.apply_final_norm and args.layer_idx != -1 and final_norm is None:
+        if args.apply_final_norm and any(l != -1 for l in layer_indices) and final_norm is None:
             print(f"[Warning] --apply_final_norm=True requested, but final_norm not found for backbone={backbone}.")
         print(
             f"Resolved default padding_side={padding_side} | final_norm={final_norm_path} | "
-            f"layer_idx={args.layer_idx} | apply_final_norm={args.apply_final_norm}"
+            f"layer_idx={layer_indices} | tgt_layer_mode={args.tgt_layer_mode} | "
+            f"apply_final_norm={args.apply_final_norm}"
         )
 
-    per_subset_results: Dict[str, Dict] = {}
+    def _tgt_layer_for(l: int) -> int:
+        return l if args.tgt_layer_mode == "same" else -1
+
+    def _cache_matches(cached: Dict, layer_idx: int, eval_indices: List[int]) -> bool:
+        norm_ok = (layer_idx == -1) or (
+            bool(cached.get("apply_final_norm", False)) == bool(args.apply_final_norm)
+        )
+        return (
+            cached.get("model_name") == args.model_name
+            and cached.get("checkpoint_path") == args.checkpoint_path
+            and cached.get("model_backbone") == backbone
+            and bool(cached.get("lora", False)) == bool(args.lora)
+            and cached.get("eval_indices") == eval_indices
+            and cached.get("layer_idx") == layer_idx
+            and norm_ok
+            and bool(cached.get("tgt_prefix_mod", True)) == bool(args.tgt_prefix_mod)
+            and cached.get("image_resolution") == args.image_resolution
+            and cached.get("max_len") == args.max_len
+        )
+
+    per_layer_per_subset: Dict[int, Dict[str, Dict]] = {l: {} for l in layer_indices}
 
     for subset in args.subsets:
         print(f"\n========== Evaluating subset: {subset} ==========")
@@ -750,139 +849,188 @@ def main() -> None:
                     tgt_seen.add(tk)
                     tgt_pairs.append(tk)
 
-        embed_path = embed_dir / f"{subset}.pt"
-        loaded_from_cache = False
-        if args.reuse_embeddings and embed_path.exists():
-            cached = torch.load(embed_path, map_location="cpu", weights_only=False)
-            if (
-                cached.get("model_name") == args.model_name
-                and cached.get("checkpoint_path") == args.checkpoint_path
-                and cached.get("model_backbone") == backbone
-                and bool(cached.get("lora", False)) == bool(args.lora)
-                and cached.get("eval_indices") == eval_indices
-                and cached.get("layer_idx") == args.layer_idx
-                and bool(cached.get("apply_final_norm", False)) == bool(args.apply_final_norm)
-                and bool(cached.get("tgt_prefix_mod", True)) == bool(args.tgt_prefix_mod)
-                and cached.get("image_resolution") == args.image_resolution
-                and cached.get("max_len") == args.max_len
-            ):
-                print(f"Reusing cached pooled embeddings: {embed_path}")
-                qry_pack = cached["qry"]
-                tgt_pack = cached["tgt"]
-                loaded_from_cache = True
-            else:
-                print(f"[Info] Cache mismatch in {embed_path}; re-encoding {subset}.")
+        qry_needed_layers = list(layer_indices)
+        tgt_needed_layers = list(dict.fromkeys(_tgt_layer_for(l) for l in layer_indices))
+        all_needed_layers = list(dict.fromkeys(qry_needed_layers + tgt_needed_layers))
 
-        if not loaded_from_cache:
+        qry_packs: Dict[int, Dict[str, object]] = {}
+        tgt_packs: Dict[int, Dict[str, object]] = {}
+
+        if args.reuse_embeddings:
+            for l in all_needed_layers:
+                candidate_paths = [embed_dir / f"{subset}_layer{l}.pt"]
+                if l == -1:
+                    candidate_paths.append(embed_dir / f"{subset}.pt")
+                for cpath in candidate_paths:
+                    if not cpath.exists():
+                        continue
+                    cached = torch.load(cpath, map_location="cpu", weights_only=False)
+                    if _cache_matches(cached, layer_idx=l, eval_indices=eval_indices):
+                        loaded_any = False
+                        if l in qry_needed_layers and cached.get("qry") is not None:
+                            qry_packs[l] = cached["qry"]
+                            loaded_any = True
+                        if l in tgt_needed_layers and cached.get("tgt") is not None:
+                            tgt_packs[l] = cached["tgt"]
+                            loaded_any = True
+                        if loaded_any:
+                            print(f"Reusing cached pooled embeddings (layer {l}): {cpath}")
+                            break
+                    else:
+                        print(f"[Info] Cache mismatch in {cpath}; will re-encode layer {l} if needed.")
+
+        missing_qry_layers = [l for l in qry_needed_layers if l not in qry_packs]
+        missing_tgt_layers = [l for l in tgt_needed_layers if l not in tgt_packs]
+
+        if missing_qry_layers or missing_tgt_layers:
             _ensure_model_loaded()
             mod_instruction = POS_MOD_DICT.get(subset, None) if data_args.tgt_prefix_mod else None
-            qry_pack = encode_unique_pairs(
-                pairs=qry_pairs,
-                model=model,
-                processor=processor,
-                collator=collator,
-                model_args=model_args,
-                data_args=data_args,
-                device=device,
-                dtype=dtype,
-                layer_idx=args.layer_idx,
-                final_norm=final_norm,
-                apply_final_norm=args.apply_final_norm,
-                batch_size=args.batch_size,
-                num_workers=args.num_workers,
-                mod_instruction=None,
-                desc=f"Encode qry [{subset}] ({len(qry_pairs)} unique)",
-            )
-            tgt_pack = encode_unique_pairs(
-                pairs=tgt_pairs,
-                model=model,
-                processor=processor,
-                collator=collator,
-                model_args=model_args,
-                data_args=data_args,
-                device=device,
-                dtype=dtype,
-                layer_idx=args.layer_idx,
-                final_norm=final_norm,
-                apply_final_norm=args.apply_final_norm,
-                batch_size=args.batch_size,
-                num_workers=args.num_workers,
-                mod_instruction=mod_instruction,
-                desc=f"Encode tgt [{subset}] ({len(tgt_pairs)} unique)",
-            )
-            if args.save_embeddings:
-                torch.save(
-                    {
-                        "subset": subset,
-                        "model_name": args.model_name,
-                        "checkpoint_path": args.checkpoint_path,
-                        "model_backbone": backbone,
-                        "lora": args.lora,
-                        "layer_idx": args.layer_idx,
-                        "apply_final_norm": args.apply_final_norm,
-                        "tgt_prefix_mod": args.tgt_prefix_mod,
-                        "image_resolution": args.image_resolution,
-                        "max_len": args.max_len,
-                        "eval_indices": eval_indices,
-                        "qry": _pack_for_save(qry_pack, save_fp16=args.save_fp16),
-                        "tgt": _pack_for_save(tgt_pack, save_fp16=args.save_fp16),
-                    },
-                    embed_path,
+            if missing_qry_layers:
+                encoded_qry = encode_unique_pairs(
+                    pairs=qry_pairs,
+                    model=model,
+                    processor=processor,
+                    collator=collator,
+                    model_args=model_args,
+                    data_args=data_args,
+                    device=device,
+                    dtype=dtype,
+                    layer_indices=missing_qry_layers,
+                    final_norm=final_norm,
+                    apply_final_norm=args.apply_final_norm,
+                    batch_size=args.batch_size,
+                    num_workers=args.num_workers,
+                    mod_instruction=None,
+                    desc=f"Encode qry [{subset}] ({len(qry_pairs)} unique, layers={missing_qry_layers})",
                 )
-                print(f"Saved pooled embeddings: {embed_path}")
+                qry_packs.update(encoded_qry)
+            if missing_tgt_layers:
+                encoded_tgt = encode_unique_pairs(
+                    pairs=tgt_pairs,
+                    model=model,
+                    processor=processor,
+                    collator=collator,
+                    model_args=model_args,
+                    data_args=data_args,
+                    device=device,
+                    dtype=dtype,
+                    layer_indices=missing_tgt_layers,
+                    final_norm=final_norm,
+                    apply_final_norm=args.apply_final_norm,
+                    batch_size=args.batch_size,
+                    num_workers=args.num_workers,
+                    mod_instruction=mod_instruction,
+                    desc=f"Encode tgt [{subset}] ({len(tgt_pairs)} unique, layers={missing_tgt_layers})",
+                )
+                tgt_packs.update(encoded_tgt)
 
-        sub_res = evaluate_cross_modality_retrieval(eval_rows, qry_pack, tgt_pack)
-        sub_res["subsampled"] = len(eval_indices) < total_rows
-        if sub_res["subsampled"]:
-            sub_res["eval_indices"] = eval_indices
-        per_subset_results[subset] = sub_res
+            if args.save_embeddings:
+                encoded_layers = list(dict.fromkeys(missing_qry_layers + missing_tgt_layers))
+                for l in encoded_layers:
+                    embed_path = embed_dir / f"{subset}_layer{l}.pt"
+                    torch.save(
+                        {
+                            "subset": subset,
+                            "model_name": args.model_name,
+                            "checkpoint_path": args.checkpoint_path,
+                            "model_backbone": backbone,
+                            "lora": args.lora,
+                            "layer_idx": l,
+                            "apply_final_norm": args.apply_final_norm,
+                            "tgt_prefix_mod": args.tgt_prefix_mod,
+                            "image_resolution": args.image_resolution,
+                            "max_len": args.max_len,
+                            "eval_indices": eval_indices,
+                            "qry": _pack_for_save(qry_packs[l], save_fp16=args.save_fp16) if l in qry_packs else None,
+                            "tgt": _pack_for_save(tgt_packs[l], save_fp16=args.save_fp16) if l in tgt_packs else None,
+                        },
+                        embed_path,
+                    )
+                    print(f"Saved pooled embeddings (layer {l}): {embed_path}")
 
+        for l in layer_indices:
+            tgt_l = _tgt_layer_for(l)
+            sub_res = evaluate_cross_modality_retrieval(eval_rows, qry_packs[l], tgt_packs[tgt_l])
+            sub_res["subsampled"] = len(eval_indices) < total_rows
+            if sub_res["subsampled"]:
+                sub_res["eval_indices"] = eval_indices
+            per_layer_per_subset[l][subset] = sub_res
+
+            layer_tag = f"layer={l}" if tgt_l == l else f"qry_layer={l}, tgt_layer={tgt_l}"
+            print_matrix_table(
+                f"[{subset}] Cross-Modality Retrieval P@1 (num_queries={len(eval_rows)}, {layer_tag})",
+                sub_res["pairs"],
+            )
+            print_detail_table(f"{subset} | {layer_tag}", sub_res["pairs"], len(eval_rows))
+
+    by_layer_results: Dict[int, Dict] = {}
+    for l in layer_indices:
+        tgt_l = _tgt_layer_for(l)
+        overall_macro = compute_macro_overall(per_layer_per_subset[l])
+        by_layer_results[l] = {
+            "layer_idx": l,
+            "tgt_layer_idx": tgt_l,
+            "overall": overall_macro,
+            "per_subset": per_layer_per_subset[l],
+        }
+        layer_tag = f"layer={l}" if tgt_l == l else f"qry_layer={l}, tgt_layer={tgt_l}"
         print_matrix_table(
-            f"[{subset}] Cross-Modality Retrieval P@1 (num_queries={len(eval_rows)}, layer={args.layer_idx})",
-            sub_res["pairs"],
+            f"OVERALL MACRO-AVG P@1 [{layer_tag}] across {len(per_layer_per_subset[l])} subset(s) (count = num_subsets)",
+            overall_macro,
         )
-        print_detail_table(subset, sub_res["pairs"], len(eval_rows))
 
-    overall_macro = compute_macro_overall(per_subset_results)
-    print_matrix_table(
-        f"OVERALL MACRO-AVG P@1 across {len(per_subset_results)} subset(s) (count = num_subsets)",
-        overall_macro,
-    )
+    if len(layer_indices) > 1:
+        print_layer_comparison_table(
+            f"OVERALL MACRO-AVG P@1 BY LAYER (tgt_layer_mode={args.tgt_layer_mode}, apply_final_norm={args.apply_final_norm})",
+            layer_indices,
+            {l: by_layer_results[l]["overall"] for l in layer_indices},
+        )
 
-    summary = {
-        "config": {
-            "model_name": args.model_name,
-            "checkpoint_path": args.checkpoint_path,
-            "model_backbone": backbone,
-            "lora": args.lora,
-            "lora_r": args.lora_r,
-            "lora_alpha": args.lora_alpha,
-            "final_norm_module": final_norm_path,
-            "layer_idx": args.layer_idx,
-            "apply_final_norm": args.apply_final_norm,
-            "dataset_name": args.dataset_name,
-            "subsets": args.subsets,
-            "dataset_split": args.dataset_split,
-            "tgt_prefix_mod": args.tgt_prefix_mod,
-            "image_resolution": args.image_resolution,
-            "max_queries": args.max_queries,
-            "shuffle": args.shuffle,
-            "seed": args.seed,
-            "batch_size": args.batch_size,
-            "save_embeddings": args.save_embeddings,
-            "modalities_note": (
-                "eos = last valid token; img = mean(image tokens); "
-                "txt = mean(text tokens excluding EOS)."
-            ),
-        },
-        "overall": overall_macro,
-        "per_subset": per_subset_results,
+    config_dict = {
+        "model_name": args.model_name,
+        "checkpoint_path": args.checkpoint_path,
+        "model_backbone": backbone,
+        "lora": args.lora,
+        "lora_r": args.lora_r,
+        "lora_alpha": args.lora_alpha,
+        "final_norm_module": final_norm_path,
+        "layer_idx": layer_indices[0] if len(layer_indices) == 1 else layer_indices,
+        "layer_indices": layer_indices,
+        "tgt_layer_mode": args.tgt_layer_mode,
+        "apply_final_norm": args.apply_final_norm,
+        "dataset_name": args.dataset_name,
+        "subsets": args.subsets,
+        "dataset_split": args.dataset_split,
+        "tgt_prefix_mod": args.tgt_prefix_mod,
+        "image_resolution": args.image_resolution,
+        "max_queries": args.max_queries,
+        "shuffle": args.shuffle,
+        "seed": args.seed,
+        "batch_size": args.batch_size,
+        "save_embeddings": args.save_embeddings,
+        "modalities_note": (
+            "eos = last valid token; img = mean(image tokens); "
+            "txt = mean(text tokens excluding EOS)."
+        ),
     }
+
+    if len(layer_indices) == 1:
+        only_l = layer_indices[0]
+        summary = {
+            "config": config_dict,
+            "overall": by_layer_results[only_l]["overall"],
+            "per_subset": by_layer_results[only_l]["per_subset"],
+        }
+    else:
+        summary = {
+            "config": config_dict,
+            "by_layer": {str(l): by_layer_results[l] for l in layer_indices},
+        }
 
     json_path = Path(f"{prefix}.json")
     csv_path = Path(f"{prefix}.csv")
     json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    save_csv(csv_path, summary)
+    save_csv(csv_path, by_layer_results)
 
     print(f"\nSaved JSON: {json_path}")
     print(f"Saved CSV : {csv_path}")

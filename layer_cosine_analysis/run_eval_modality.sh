@@ -11,7 +11,7 @@ LORA_ALPHA=64
 
 # Ví dụ student FastVLM checkpoint:
 # MODEL_NAME="apple/FastVLM-0.5B"
-# CHECKPOINT_PATH="training/<exp_dir>/checkpoint-epoch-0"
+# CHECKPOINT_PATH=""
 # MODEL_BACKBONE="llava_qwen2"
 # LORA="True"
 # LORA_R=64
@@ -23,20 +23,22 @@ DATASET_SPLIT="test"
 IMAGE_DIR="eval_images/"
 SUBSETS=(
   "ImageNet-1K"
+  "N24News"
   # "OK-VQA"
   # "MSCOCO_i2t"
   # "MSCOCO_t2i"
 )
-MAX_QUERIES=200             # 0 = chạy hết subset; >0 = lấy cố định K query giống nhau giữa Teacher & Student
+MAX_QUERIES=0          # 0 = chạy hết subset; >0 = lấy cố định K query giống nhau giữa Teacher & Student
 BATCH_SIZE=4
-IMAGE_RESOLUTION="low"
+IMAGE_RESOLUTION=""
 
 # ====== Pooling & output config ======
-LAYER_IDX=-1                # -1 = layer cuối (L-1), -2 = layer áp chót (L-2)
+LAYER_IDX=(-1)              # 1 hoặc nhiều layer trong 1 lần forward, ví dụ: (-1 -2 -3)
 APPLY_FINAL_NORM="False"    # Chỉ tác dụng khi LAYER_IDX != -1
 SAVE_EMBEDDINGS="True"      # Lưu vector pooled (eos, img, txt) ra <OUTPUT_PREFIX>_embeddings/<subset>.pt
 REUSE_EMBEDDINGS="False"    # True = đọc lại embeddings đã lưu nếu có (không cần forward lại)
 OUTPUT_PREFIX="layer_cosine_analysis/results/b3_qwen2_2b_modality_retrieval"
+# OUTPUT_PREFIX="layer_cosine_analysis/results/FastVLM-0.5B"
 
 # ====== Run ======
 EXTRA_ARGS=()
@@ -58,7 +60,7 @@ python layer_cosine_analysis/eval_modality_retrieval.py \
   --image_dir "${IMAGE_DIR}" \
   --image_resolution "${IMAGE_RESOLUTION}" \
   --tgt_prefix_mod "True" \
-  --layer_idx "${LAYER_IDX}" \
+  --layer_idx "${LAYER_IDX[@]}" \
   --apply_final_norm "${APPLY_FINAL_NORM}" \
   --max_queries "${MAX_QUERIES}" \
   --shuffle "True" \
