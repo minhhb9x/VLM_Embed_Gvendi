@@ -70,36 +70,6 @@ class GVENDILoss(nn.Module):
             params.append(p)
         return params
 
-    def _extract_grads_old(
-        self,
-        loss: Tensor,
-        params: List[nn.Parameter],
-        create_graph: bool = False,
-        retain_graph: bool = False,
-    ):
-        """
-        loss: scalar InfoNCE loss
-        params: selected LoRA parameters
-
-        Returns:
-            G: [1, P]
-            P = total number of selected parameters
-        """
-        grads = torch.autograd.grad(
-            outputs=loss,
-            inputs=params,
-            create_graph=create_graph,
-            retain_graph=retain_graph,
-            allow_unused=False,
-        )
-
-        g = torch.cat([
-            grad.reshape(-1).float()
-            for grad in grads
-        ])
-
-        return g.unsqueeze(0)  # [1, P]
-
 
     def _extract_grads(
         self,
@@ -209,17 +179,59 @@ class GVENDILoss(nn.Module):
 
         return (loss_q + loss_p) / 2
 
-    def rkd_angle(self, student: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
+
+    def _find_final_norm(self, model: nn.Module):
+        root = getattr(model, "module", model)
+        root = getattr(root, "encoder", root)
+        while hasattr(root, "get_base_model"):
+            base = root.get_base_model()
+            if base is root:
+                break
+            root = base
+        for path in (
+            ("model", "language_model", "model", "norm"),
+            ("model", "language_model", "norm"),
+            ("language_model", "model", "norm"),
+            ("language_model", "norm"),
+            ("model", "norm"),
+            ("norm",),
+        ):
+            cur = root
+            for attr in path:
+                if not hasattr(cur, attr):
+                    cur = None
+                    break
+                cur = getattr(cur, attr)
+            if isinstance(cur, nn.Module) and not isinstance(cur, nn.Identity):
+                return cur
+        return None
+
+    def _pool_eos(self, hidden_state: Tensor, attention_mask: Tensor, final_norm=None) -> Tensor:
+        left_padding = (attention_mask[:, -1].sum() == attention_mask.shape[0])
+        if left_padding:
+            reps = hidden_state[:, -1, :]
+        else:
+            max_length = hidden_state.size(1)
+            num_padding_tokens = (attention_mask == 0).long().sum(dim=1)
+            eos_indices = max_length - num_padding_tokens - 1
+            reps = hidden_state[torch.arange(hidden_state.size(0), device=hidden_state.device), eos_indices]
+        if final_norm is not None:
+            param = next(final_norm.parameters(), None)
+            if param is not None and reps.dtype != param.dtype:
+                reps = final_norm(reps.to(dtype=param.dtype)).to(dtype=reps.dtype)
+            else:
+                reps = final_norm(reps)
+        return reps
+
+    def cosine_matrix_kd_loss(self, S1, S2, T1, T2):
+        S1 = F.normalize(S1.float(), p=2, dim=-1)
+        S2 = F.normalize(S2.float(), p=2, dim=-1)
         with torch.no_grad():
-            teacher_diff = teacher.unsqueeze(0) - teacher.unsqueeze(1)
-            teacher_diff = F.normalize(teacher_diff, p=2, dim=2)
-            teacher_angle = torch.bmm(teacher_diff, teacher_diff.transpose(1, 2)).reshape(-1)
-
-        student_diff = student.unsqueeze(0) - student.unsqueeze(1)
-        student_diff = F.normalize(student_diff, p=2, dim=2)
-        student_angle = torch.bmm(student_diff, student_diff.transpose(1, 2)).reshape(-1)
-
-        return F.smooth_l1_loss(student_angle, teacher_angle)
+            T1 = F.normalize(T1.float(), p=2, dim=-1)
+            T2 = F.normalize(T2.float(), p=2, dim=-1)
+            t_sim = T1 @ T2.transpose(0, 1)
+        s_sim = S1 @ S2.transpose(0, 1)
+        return F.mse_loss(s_sim, t_sim)
 
     def distillcse_kd_loss(self, S1, S2, T1, T2, tau=0.02):
         """
@@ -318,8 +330,14 @@ class GVENDILoss(nn.Module):
         all_teacher_pos_reps = all_teacher_pos_reps.detach()
         del teacher_qry_reps, teacher_pos_reps
 
-        student_qry_reps = student_model.encode_input(student_qry_input)[0]
-        student_pos_reps = student_model.encode_input(student_pos_input)[0]
+        num_self_kd_layers = getattr(self.args, "num_self_kd_layers", 0)
+        student_qry_out = student_model.encode_input(student_qry_input)
+        student_pos_out = student_model.encode_input(student_pos_input)
+        student_qry_reps = student_qry_out[0]
+        student_pos_reps = student_pos_out[0]
+        student_qry_hs = student_qry_out[3] if num_self_kd_layers > 0 else None
+        student_pos_hs = student_pos_out[3] if num_self_kd_layers > 0 else None
+        del student_qry_out, student_pos_out
 
         if self.world_size > 1:
             all_student_qry_reps = self._dist_gather_tensor(student_qry_reps)
@@ -372,6 +390,7 @@ class GVENDILoss(nn.Module):
                 grad_loss = Ks.sum() * 0.0
 
 
+        tau = getattr(self.args, "d_cse_temperature", 0.02)
         kd_loss = torch.zeros_like(contrastive_loss)
         if self.args.use_distill_cse_loss:
             # projectors = distiller.projectors
@@ -381,14 +400,51 @@ class GVENDILoss(nn.Module):
             kd_loss = self.distillcse_kd_loss(
                 all_student_qry_reps, all_student_pos_reps,
                 all_teacher_qry_reps, all_teacher_pos_reps,
+                tau=tau,
             )
-        
-        loss = contrastive_loss + self.args.grad_weight * grad_loss + self.args.kd_weight * kd_loss
+
+        self_kd_loss = torch.zeros_like(contrastive_loss)
+        if num_self_kd_layers > 0 and student_qry_hs is not None and student_pos_hs is not None:
+            qry_hs = getattr(student_qry_hs, "hidden_states", student_qry_hs)
+            pos_hs = getattr(student_pos_hs, "hidden_states", student_pos_hs)
+            qry_layers = qry_hs[1:] if len(qry_hs) > 1 else qry_hs
+            pos_layers = pos_hs[1:] if len(pos_hs) > 1 else pos_hs
+            k_pairs = min(num_self_kd_layers, len(qry_layers) - 1, len(pos_layers) - 1)
+            if k_pairs > 0:
+                final_norm = self._find_final_norm(student_model)
+
+                layer_reps = []
+                start_idx = len(qry_layers) - 1 - k_pairs
+                for l_idx in range(start_idx, len(qry_layers) - 1):
+                    q_l = self._pool_eos(qry_layers[l_idx], student_qry_input["attention_mask"], final_norm)
+                    p_l = self._pool_eos(pos_layers[l_idx], student_pos_input["attention_mask"], final_norm)
+                    if self.world_size > 1:
+                        q_l = self._dist_gather_tensor(q_l)
+                        p_l = self._dist_gather_tensor(p_l)
+                    layer_reps.append((q_l, p_l))
+                layer_reps.append((all_student_qry_reps, all_student_pos_reps))
+
+                for i in range(k_pairs):
+                    q_low, p_low = layer_reps[i]
+                    q_high, p_high = layer_reps[i + 1]
+                    self_kd_loss = self_kd_loss + self.cosine_matrix_kd_loss(
+                        q_low, p_low, q_high, p_high
+                    )
+                self_kd_loss = self_kd_loss / k_pairs
+
+        self_kd_weight = getattr(self.args, "eos_kd_weight", 1.0) if num_self_kd_layers > 0 else 0.0
+        loss = (
+            contrastive_loss
+            + self.args.grad_weight * grad_loss
+            + self.args.kd_weight * kd_loss
+            + self_kd_weight * self_kd_loss
+        )
 
         return {
             'loss': loss,
             'contrastive_loss': contrastive_loss,
             'grad_loss': grad_loss,
             'kd_loss': kd_loss,
+            'self_kd_loss': self_kd_loss,
         }
                         
