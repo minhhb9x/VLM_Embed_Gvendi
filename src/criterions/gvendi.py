@@ -16,17 +16,27 @@ class RademacherProjection(nn.Module):
         self.block_size = block_size
         self.scale      = proj_dim ** -0.5
 
-    def forward(self, g: torch.Tensor) -> torch.Tensor:
-        B, D = g.shape
-        out  = torch.zeros(B, self.proj_dim, device=g.device, dtype=g.dtype)
-        rng  = torch.Generator(device=g.device)
-        for start in range(0, D, self.block_size):
-            end = min(start + self.block_size, D)
-            rng.manual_seed(self.seed + start)
-            Pi  = (torch.randint(0, 2, (end - start, self.proj_dim),
-                                 generator=rng, device=g.device,
-                                 dtype=g.dtype) * 2 - 1)
-            out = out + g[:, start:end] @ Pi
+    def forward(self, grads) -> torch.Tensor:
+        if isinstance(grads, torch.Tensor):
+            grads = (grads,)
+        B = grads[0].shape[0]
+        device = grads[0].device
+        out = torch.zeros(B, self.proj_dim, device=device, dtype=torch.float32)
+        rng = torch.Generator(device=device)
+        offset = 0
+        for g in grads:
+            g2d = g.reshape(B, -1)
+            D = g2d.shape[1]
+            for start in range(0, D, self.block_size):
+                end = min(start + self.block_size, D)
+                rng.manual_seed(self.seed + offset + start)
+                Pi = torch.randint(
+                    0, 2, (end - start, self.proj_dim),
+                    generator=rng, device=device, dtype=g2d.dtype
+                )
+                Pi.mul_(2).sub_(1)
+                out = out + (g2d[:, start:end] @ Pi).float()
+            offset += D
         return out * self.scale
 
 class GVENDILoss(nn.Module):
@@ -81,7 +91,7 @@ class GVENDILoss(nn.Module):
         losses: [B] - per-anchor InfoNCE losses
 
         Returns:
-            G: [B, P]
+            tuple of per-parameter gradient tensors, each with leading dim B
         """
         B = losses.size(0)
 
@@ -97,9 +107,7 @@ class GVENDILoss(nn.Module):
             allow_unused=False,
         )
 
-        G = torch.cat([g.reshape(B, -1).float() for g in grads], dim=-1) # [B, P]
-
-        return G
+        return grads
 
     
     def get_num_layers(self,model):
@@ -135,8 +143,12 @@ class GVENDILoss(nn.Module):
                 if not any(k in name for k in self.extracted_layer_ids):
                     continue
 
-                if teacher_has_lora and "lora" not in name.lower():
-                    continue
+                if teacher_has_lora:
+                    if "lora" not in name.lower():
+                        continue
+                else:
+                    if "o_proj" not in name:
+                        continue
 
                 param.requires_grad_(True)
                 self.teacher_grad_params.append(param)
@@ -306,11 +318,13 @@ class GVENDILoss(nn.Module):
                 end = start + local_b
                 local_teacher_losses = teacher_losses[start:end]
 
-                teacher_grads = self._extract_grads(
-                    local_teacher_losses,
-                    self.teacher_grad_params,
-                    create_graph=False
-                ).detach()
+                teacher_grads = tuple(
+                    g.detach() for g in self._extract_grads(
+                        local_teacher_losses,
+                        self.teacher_grad_params,
+                        create_graph=False
+                    )
+                )
 
                 with torch.no_grad():
                     projected_teacher_grads = self._tea_rademacher_proj(teacher_grads)
