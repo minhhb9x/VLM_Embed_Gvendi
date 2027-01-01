@@ -472,6 +472,13 @@ def spectral_erank(X, center=False):
     return (-positive * positive.log()).sum().exp().item()
 
 
+def mean_std(values: List[float]) -> Tuple[float, float]:
+    t = torch.tensor(values, dtype=torch.float64)
+    mean = t.mean().item()
+    std = t.std(unbiased=False).item() if len(values) > 1 else 0.0
+    return mean, std
+
+
 def projected_batch_grads(losses, params, projector):
     """Per-anchor InfoNCE gradients, projected immediately to [B, proj_dim]."""
     rows, norms = [], []
@@ -623,6 +630,7 @@ def main():
         print("Token embedding device:", embedding_modules[0][1])
 
     projected, embeddings, raw_norms = [], [], []
+    batch_gvendi_list, batch_eos_erank_list = [], []
     subset_counts: Counter = Counter()
     for step, batch in enumerate(tqdm(loader, desc="G-Vendi (MMEB-eval)")):
         qry = to_device(batch["qry"], device)
@@ -643,14 +651,19 @@ def main():
         per_anchor_losses = F.cross_entropy(scores, targets, reduction="none")
 
         rows, norms = projected_batch_grads(per_anchor_losses, params, projector)
+        q_cpu = q.detach().float().cpu()
+        batch_gvendi_list.append(spectral_erank(rows))
+        batch_eos_erank_list.append(spectral_erank(q_cpu, center=True))
         projected.append(rows)
         raw_norms.extend(norms)
-        embeddings.append(q.detach().float().cpu())
+        embeddings.append(q_cpu)
 
         del qry, pos, q, p, scores, per_anchor_losses
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+    gvendi_mean, gvendi_std = mean_std(batch_gvendi_list)
+    eos_erank_mean, eos_erank_std = mean_std(batch_eos_erank_list)
     G = torch.cat(projected)
     E = torch.cat(embeddings)
     result = {
@@ -672,8 +685,14 @@ def main():
         "samples": G.size(0),
         "num_layers": args.num_layers,
         "proj_dim": args.proj_dim,
-        "gradient_gvendi": spectral_erank(G),
-        "eos_erank": spectral_erank(E, center=True),
+        "gradient_gvendi": gvendi_mean,
+        "gradient_gvendi_std": gvendi_std,
+        "eos_erank": eos_erank_mean,
+        "eos_erank_std": eos_erank_std,
+        "pooled_gradient_gvendi": spectral_erank(G),
+        "pooled_eos_erank": spectral_erank(E, center=True),
+        "per_batch_gradient_gvendi": batch_gvendi_list,
+        "per_batch_eos_erank": batch_eos_erank_list,
         "mean_raw_gradient_norm": sum(raw_norms) / len(raw_norms),
         "seed": args.seed,
         "subsets": args.subset_name,
@@ -681,9 +700,18 @@ def main():
     }
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(f"\nBatches={result['batches']} | samples={result['samples']} | counts={result['subset_sample_counts']}")
-    print(f"Gradient G-Vendi: {result['gradient_gvendi']:.4f}")
-    print(f"EOS embedding eRank: {result['eos_erank']:.4f}")
+    print(
+        f"\nBatches={result['batches']} | batch_size={result['batch_size']} "
+        f"| samples={result['samples']} | counts={result['subset_sample_counts']}"
+    )
+    print(
+        f"Batch-mean Gradient G-Vendi: {result['gradient_gvendi']:.4f} "
+        f"+/- {result['gradient_gvendi_std']:.4f} (pooled: {result['pooled_gradient_gvendi']:.4f})"
+    )
+    print(
+        f"Batch-mean EOS eRank:        {result['eos_erank']:.4f} "
+        f"+/- {result['eos_erank_std']:.4f} (pooled: {result['pooled_eos_erank']:.4f})"
+    )
     print(f"Saved: {args.output}")
 
 
