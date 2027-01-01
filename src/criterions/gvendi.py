@@ -49,11 +49,7 @@ class GVENDILoss(nn.Module):
         self.teacher_grad_params = []
         self.student_grad_params = []
 
-        self.grad_dim = 512
-
-        self.grad_stu_proj = nn.Linear(self.grad_dim, self.grad_dim, bias=False)
-        with torch.no_grad():
-            nn.init.orthogonal_(self.grad_stu_proj.weight)
+        self.grad_dim = getattr(self.args, "grad_proj_dim", 512)
 
         if dist.is_initialized():
             self.world_size = dist.get_world_size()
@@ -171,9 +167,6 @@ class GVENDILoss(nn.Module):
                     self.student_grad_params.append(param)
             stu_grad_dim = sum(p.numel() for p in self.student_grad_params)
             self._stu_rademacher_proj = RademacherProjection(param_dim=stu_grad_dim, proj_dim=self.grad_dim)
-
-            device = self.student_grad_params[0].device
-            self.grad_stu_proj = self.grad_stu_proj.to(device)
 
             self.teacher_grads = True
 

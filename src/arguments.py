@@ -143,6 +143,7 @@ class TrainingArguments(TrainingArguments):
     use_distill_grad_loss: bool = field(default=True, metadata={"help": "Use distill grad loss"})
     sigreg_weight: float = field(default=0.05, metadata={"help": "weight for sigreg loss"})
     grad_weight: float = field(default=0.1, metadata={"help": "weight for grad loss"})
+    grad_proj_dim: int = field(default=512, metadata={"help": "Projection dimension for RademacherProjection in GVENDILoss"})
     num_layers: int = field(default=1, metadata={"help": "Number of layers for sigreg"})
     d_cse_temperature: float = field(default=0.02, metadata={"help": "distill cse temperature for softmax"})
 
