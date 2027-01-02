@@ -1,4 +1,4 @@
-"""Measure InfoNCE gradient G-Vendi and EOS eRank for a single MMEB model on MMEB-eval.
+"""Measure InfoNCE gradient G-Vendi, raw gradient eRank, and EOS eRank on MMEB-eval.
 
 Run from the root of VLM_Embed_Gvendi. Loads any specified MMEB model (HF repo,
 base/merged model, or LoRA checkpoint) and evaluates on MMEB-eval subsets using
@@ -368,6 +368,7 @@ def select_grad_params(
     model: MMEBModel,
     num_layers: int,
     grad_params: str = "auto",
+    expect_lora: bool = False,
 ) -> Tuple[List[nn.Parameter], str, List[int], str]:
     """Enable grads only on the last ``num_layers`` LLM decoder layers (LoRA or full)."""
     layers_path, llm_layers = find_llm_layers(model)
@@ -393,7 +394,7 @@ def select_grad_params(
         if not lora_params:
             raise RuntimeError(
                 f"No LoRA/DoRA parameters in {layers_path} layers {selected_indices}. "
-                "Use --grad_params auto or --grad_params all for non-LoRA models."
+                "Use --grad_params auto or --grad_params all for non-LoRA/merged models."
             )
         chosen, mode = lora_params, "lora"
     elif grad_params == "all":
@@ -403,6 +404,12 @@ def select_grad_params(
             chosen, mode = lora_params, "lora"
         else:
             chosen, mode = all_params, "all"
+            if expect_lora:
+                print(
+                    "[Warning] --lora=True but no LoRA adapters found in model "
+                    "(adapters may have been merged on load). Falling back to grad_params='all'; "
+                    "ensure all compared models use the same grad_param_mode."
+                )
     else:
         raise ValueError(f"Unsupported grad_params={grad_params!r}")
 
@@ -462,26 +469,67 @@ class RademacherProjection:
         return out / math.sqrt(self.proj_dim)
 
 
-def spectral_erank(X, center=False):
-    X = X.double()
+def spectral_erank_and_spectrum(
+    X: torch.Tensor,
+    center: bool = False,
+    tol: float = 1e-12,
+) -> Tuple[float, torch.Tensor]:
+    """Exact Shannon-entropy effective rank of PSD Gram matrix K = X X^T (Eq. 10).
+
+    Uses float64 SVD singular values squared (lambda_i = sigma_i^2) with relative
+    zero-eigenvalue filtering to avoid condition-number squaring noise.
+    """
+    if X.numel() == 0 or X.size(0) == 0:
+        return 0.0, torch.empty(0, dtype=torch.float64)
+    X64 = X.detach().to(dtype=torch.float64, device="cpu")
     if center:
-        X = X - X.mean(dim=0, keepdim=True)
-    eigvals = torch.linalg.eigvalsh(X @ X.T).clamp_min(0)
-    probs = eigvals / eigvals.sum().clamp_min(1e-20)
-    positive = probs[probs > 0]
-    return (-positive * positive.log()).sum().exp().item()
+        X64 = X64 - X64.mean(dim=0, keepdim=True)
+    s = torch.linalg.svdvals(X64)
+    eigvals = s.pow(2)
+    max_eig = eigvals.max().item()
+    if max_eig <= 0.0:
+        return 0.0, torch.empty(0, dtype=torch.float64)
+    eigvals = eigvals[eigvals > tol * max_eig]
+    probs = eigvals / eigvals.sum()
+    erank = torch.exp(-(probs * torch.log(probs)).sum()).item()
+    return erank, probs
+
+
+def spectral_erank(X: torch.Tensor, center: bool = False, tol: float = 1e-12) -> float:
+    erank, _ = spectral_erank_and_spectrum(X, center=center, tol=tol)
+    return erank
+
+
+def k_for_explained_variance(probs: torch.Tensor, threshold: float) -> int:
+    if probs.numel() == 0:
+        return 0
+    cumsum = torch.cumsum(probs, dim=0)
+    hits = torch.nonzero(cumsum >= threshold, as_tuple=False)
+    return int(hits[0].item() + 1) if hits.numel() > 0 else int(probs.numel())
 
 
 def mean_std(values: List[float]) -> Tuple[float, float]:
+    if not values:
+        return 0.0, 0.0
     t = torch.tensor(values, dtype=torch.float64)
     mean = t.mean().item()
-    std = t.std(unbiased=False).item() if len(values) > 1 else 0.0
+    std = t.std(unbiased=True).item() if len(values) > 1 else 0.0
     return mean, std
 
 
-def projected_batch_grads(losses, params, projector):
-    """Per-anchor InfoNCE gradients, projected immediately to [B, proj_dim]."""
-    rows, norms = [], []
+def projected_batch_grads(
+    losses: torch.Tensor,
+    params: List[nn.Parameter],
+    projector: RademacherProjection,
+    zero_norm_tol: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor, List[float], List[bool]]:
+    """Per-anchor InfoNCE gradients, returning both L2-normalized and raw projections.
+
+    Anchors whose raw gradient norm falls below ``zero_norm_tol`` (saturated InfoNCE
+    samples dominated by bf16 rounding noise) are flagged in ``valid_mask`` and zeroed
+    in ``norm_rows`` so normalization does not amplify noise into random unit vectors.
+    """
+    norm_rows, raw_rows, norms, valid_mask = [], [], [], []
     for i in range(losses.numel()):
         grads = torch.autograd.grad(
             losses[i], params,
@@ -489,11 +537,20 @@ def projected_batch_grads(losses, params, projector):
             create_graph=False,
             allow_unused=False,
         )
-        norms.append(torch.stack([g.detach().float().norm() for g in grads]).norm().item())
-        row = projector(grads)
-        rows.append(F.normalize(row, dim=0, eps=1e-8).cpu())
+        raw_norm = torch.stack([g.detach().float().norm() for g in grads]).norm().item()
+        raw_row = projector(grads).cpu()
+        proj_norm = raw_row.norm().item()
+        is_valid = (raw_norm > zero_norm_tol) and (proj_norm > 1e-8)
+        if is_valid:
+            norm_row = F.normalize(raw_row, dim=0, eps=1e-8)
+        else:
+            norm_row = torch.zeros_like(raw_row)
+        norms.append(raw_norm)
+        valid_mask.append(is_valid)
+        raw_rows.append(raw_row)
+        norm_rows.append(norm_row)
         del grads
-    return torch.stack(rows), norms
+    return torch.stack(norm_rows), torch.stack(raw_rows), norms, valid_mask
 
 
 def encode_reps(model: MMEBModel, batch_inputs) -> torch.Tensor:
@@ -613,14 +670,18 @@ def main():
     )
 
     load_kwargs = {"processor": processor} if model_backbone == GME else {}
-    model = MMEBModel.load(model_args, is_trainable=False, **load_kwargs)
+    # Keep LoRA adapters unmerged when requested so grad_params='lora' is preserved.
+    keep_adapters = bool(args.lora and args.grad_params != "all")
+    model = MMEBModel.load(model_args, is_trainable=keep_adapters, **load_kwargs)
     model = model.to(device=device, dtype=dtype).eval()
     params, grad_param_mode, selected_layers, layers_path = select_grad_params(
-        model, args.num_layers, grad_params=args.grad_params,
+        model,
+        args.num_layers,
+        grad_params=args.grad_params,
+        expect_lora=args.lora,
     )
     projector = RademacherProjection(args.proj_dim, args.proj_block_size, args.seed)
 
-    # Sanity-check text embedding placement, useful for diagnosing CPU/GPU mismatches.
     embedding_modules = [
         (name, mod.weight.device)
         for name, mod in model.named_modules()
@@ -629,9 +690,11 @@ def main():
     if embedding_modules:
         print("Token embedding device:", embedding_modules[0][1])
 
-    projected, embeddings, raw_norms = [], [], []
-    batch_gvendi_list, batch_eos_erank_list = [], []
+    projected_norm, projected_raw, embeddings = [], [], []
+    batch_grams, raw_norms, anchor_losses, valid_flags = [], [], [], []
+    batch_gvendi_list, batch_raw_erank_list, batch_eos_erank_list = [], [], []
     subset_counts: Counter = Counter()
+
     for step, batch in enumerate(tqdm(loader, desc="G-Vendi (MMEB-eval)")):
         qry = to_device(batch["qry"], device)
         pos = to_device(batch["pos"], device)
@@ -650,12 +713,23 @@ def main():
         targets = torch.arange(q.size(0), device=scores.device)
         per_anchor_losses = F.cross_entropy(scores, targets, reduction="none")
 
-        rows, norms = projected_batch_grads(per_anchor_losses, params, projector)
+        norm_rows, raw_rows, norms, valid_mask = projected_batch_grads(
+            per_anchor_losses, params, projector
+        )
+        valid_idx = torch.tensor(valid_mask, dtype=torch.bool)
         q_cpu = q.detach().float().cpu()
-        batch_gvendi_list.append(spectral_erank(rows))
+
+        if int(valid_idx.sum().item()) >= 2:
+            batch_gvendi_list.append(spectral_erank(norm_rows[valid_idx], center=False))
+        batch_raw_erank_list.append(spectral_erank(raw_rows, center=False))
         batch_eos_erank_list.append(spectral_erank(q_cpu, center=True))
-        projected.append(rows)
+
+        batch_grams.append((norm_rows @ norm_rows.T).to(torch.float32))
+        projected_norm.append(norm_rows)
+        projected_raw.append(raw_rows)
         raw_norms.extend(norms)
+        anchor_losses.extend(per_anchor_losses.detach().float().cpu().tolist())
+        valid_flags.extend(valid_mask)
         embeddings.append(q_cpu)
 
         del qry, pos, q, p, scores, per_anchor_losses
@@ -663,9 +737,42 @@ def main():
             torch.cuda.empty_cache()
 
     gvendi_mean, gvendi_std = mean_std(batch_gvendi_list)
+    raw_erank_mean, raw_erank_std = mean_std(batch_raw_erank_list)
     eos_erank_mean, eos_erank_std = mean_std(batch_eos_erank_list)
-    G = torch.cat(projected)
+
+    G_norm = torch.cat(projected_norm)
+    G_raw = torch.cat(projected_raw)
     E = torch.cat(embeddings)
+    valid_tensor = torch.tensor(valid_flags, dtype=torch.bool)
+    G_norm_valid = G_norm[valid_tensor]
+
+    pooled_gvendi, grad_probs = spectral_erank_and_spectrum(G_norm_valid, center=False)
+    pooled_raw_erank, raw_grad_probs = spectral_erank_and_spectrum(G_raw, center=False)
+    pooled_eos, eos_probs = spectral_erank_and_spectrum(E, center=True)
+
+    norms_t = torch.tensor(raw_norms, dtype=torch.float64)
+    losses_t = torch.tensor(anchor_losses, dtype=torch.float64)
+    zero_grad_frac = float((~valid_tensor).double().mean().item())
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tensor_path = out_path.with_suffix(".pt")
+    torch.save(
+        {
+            "G_norm": G_norm,
+            "G_raw": G_raw,
+            "valid_mask": valid_tensor,
+            "batch_grams": torch.stack(batch_grams),
+            "grad_eigvals": grad_probs,
+            "raw_grad_eigvals": raw_grad_probs,
+            "eos_eigvals": eos_probs,
+            "raw_norms": norms_t,
+            "anchor_losses": losses_t,
+            "selected_batches": selected_batches,
+        },
+        tensor_path,
+    )
+
     result = {
         "model": checkpoint_path or args.model_name,
         "model_name": args.model_name,
@@ -682,37 +789,66 @@ def main():
         "image_resolution": args.image_resolution or None,
         "batches": len(loader),
         "batch_size": args.batch_size,
-        "samples": G.size(0),
+        "samples": G_norm.size(0),
+        "valid_grad_samples": int(valid_tensor.sum().item()),
+        "zero_grad_fraction": zero_grad_frac,
         "num_layers": args.num_layers,
         "proj_dim": args.proj_dim,
         "gradient_gvendi": gvendi_mean,
         "gradient_gvendi_std": gvendi_std,
+        "raw_gradient_erank": raw_erank_mean,
+        "raw_gradient_erank_std": raw_erank_std,
         "eos_erank": eos_erank_mean,
         "eos_erank_std": eos_erank_std,
-        "pooled_gradient_gvendi": spectral_erank(G),
-        "pooled_eos_erank": spectral_erank(E, center=True),
+        "pooled_gradient_gvendi": pooled_gvendi,
+        "pooled_raw_gradient_erank": pooled_raw_erank,
+        "pooled_eos_erank": pooled_eos,
+        "top1_variance_ratio_gradient": float(grad_probs[0].item()) if grad_probs.numel() else 0.0,
+        "k_90_gradient": k_for_explained_variance(grad_probs, 0.90),
+        "k_95_gradient": k_for_explained_variance(grad_probs, 0.95),
+        "top1_variance_ratio_raw_gradient": float(raw_grad_probs[0].item()) if raw_grad_probs.numel() else 0.0,
+        "k_90_raw_gradient": k_for_explained_variance(raw_grad_probs, 0.90),
+        "k_95_raw_gradient": k_for_explained_variance(raw_grad_probs, 0.95),
         "per_batch_gradient_gvendi": batch_gvendi_list,
+        "per_batch_raw_gradient_erank": batch_raw_erank_list,
         "per_batch_eos_erank": batch_eos_erank_list,
-        "mean_raw_gradient_norm": sum(raw_norms) / len(raw_norms),
+        "pooled_gradient_eigvals": grad_probs.tolist(),
+        "pooled_raw_gradient_eigvals": raw_grad_probs.tolist(),
+        "pooled_eos_eigvals": eos_probs.tolist(),
+        "mean_raw_gradient_norm": float(norms_t.mean().item()),
+        "median_raw_gradient_norm": float(norms_t.median().item()),
+        "mean_anchor_loss": float(losses_t.mean().item()),
+        "median_anchor_loss": float(losses_t.median().item()),
         "seed": args.seed,
         "subsets": args.subset_name,
         "subset_sample_counts": dict(subset_counts),
+        "tensor_artifact": str(tensor_path),
     }
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(
         f"\nBatches={result['batches']} | batch_size={result['batch_size']} "
-        f"| samples={result['samples']} | counts={result['subset_sample_counts']}"
+        f"| samples={result['samples']} (valid={result['valid_grad_samples']}, "
+        f"zero_grad={zero_grad_frac:.1%}) | counts={result['subset_sample_counts']}"
+    )
+    print(
+        f"Anchor loss (mean/med):      {result['mean_anchor_loss']:.4f} / {result['median_anchor_loss']:.4f} "
+        f"| raw grad norm (mean/med): {result['mean_raw_gradient_norm']:.4e} / {result['median_raw_gradient_norm']:.4e}"
     )
     print(
         f"Batch-mean Gradient G-Vendi: {result['gradient_gvendi']:.4f} "
-        f"+/- {result['gradient_gvendi_std']:.4f} (pooled: {result['pooled_gradient_gvendi']:.4f})"
+        f"+/- {result['gradient_gvendi_std']:.4f} "
+        f"(pooled: {result['pooled_gradient_gvendi']:.4f}, k90={result['k_90_gradient']})"
+    )
+    print(
+        f"Batch-mean Raw Grad eRank:   {result['raw_gradient_erank']:.4f} "
+        f"+/- {result['raw_gradient_erank_std']:.4f} "
+        f"(pooled: {result['pooled_raw_gradient_erank']:.4f}, k90={result['k_90_raw_gradient']})"
     )
     print(
         f"Batch-mean EOS eRank:        {result['eos_erank']:.4f} "
         f"+/- {result['eos_erank_std']:.4f} (pooled: {result['pooled_eos_erank']:.4f})"
     )
-    print(f"Saved: {args.output}")
+    print(f"Saved: {out_path} and {tensor_path}")
 
 
 if __name__ == "__main__":
